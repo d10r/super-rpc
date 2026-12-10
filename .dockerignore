@@ -15,3 +15,12 @@ coverage
 .env
 .env.*
 config.example.yaml
+data/
+test/
+docs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+scripts/
+eslint.config.mjs

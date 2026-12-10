@@ -1,17 +1,18 @@
-FROM node:20-alpine
-
-# Build deps for sqlite3 native module
-RUN apk add --no-cache python3 make g++
+FROM node:26-alpine
 
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 
 COPY . .
-RUN npm run build && npm prune --production && npm cache clean --force
+RUN npm run build && npm prune --omit=dev && npm cache clean --force
 
+# Note: runs as root on purpose — existing deployments bind-mount a data/
+# directory whose files were written by the previous root-running image.
 RUN mkdir -p /app/data
+
+ENV NODE_ENV=production
 
 EXPOSE 4500
 EXPOSE 4510

@@ -1,9 +1,13 @@
 {
     "compilerOptions": {
-        "target": "es2020",
+        "target": "es2023",
+        "lib": ["es2023"],
         "module": "commonjs",
+        "moduleResolution": "node",
         "outDir": "./dist",
         "rootDir": "./src",
+        "types": ["node"],
+        "declaration": true,
         "strict": true,
         "esModuleInterop": true,
         "skipLibCheck": true,
@@ -13,6 +17,8 @@
         "src/**/*"
     ],
     "exclude": [
-        "node_modules"
+        "node_modules",
+        "dist",
+        "test"
     ]
 }

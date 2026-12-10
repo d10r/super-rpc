@@ -6,6 +6,31 @@ export enum LogLevel {
     NONE = 4
 }
 
+const URL_PATTERN = /\bhttps?:\/\/[^\s"'`()<>[\]]+/gi;
+
+/**
+ * Final-sink defense: upstream URLs may embed credentials in userinfo, path or
+ * query (e.g. Alchemy keys). Replace any http(s) URL in a log line with its
+ * bare origin; unparseable matches are redacted entirely.
+ */
+export function scrubText(text: string): string {
+    return text.replace(URL_PATTERN, (match) => {
+        try {
+            return new URL(match).origin;
+        } catch {
+            return '<redacted-url>';
+        }
+    });
+}
+
+/** Safe single-line rendering of a thrown/rejected value for logs. */
+export function describeError(e: unknown): string {
+    if (e instanceof Error) {
+        return scrubText(`${e.name}: ${e.message}`);
+    }
+    return scrubText(String(e));
+}
+
 export class Logger {
     private level: LogLevel;
 
@@ -21,7 +46,7 @@ export class Logger {
     }
 
     private formatMsg(level: string, msg: string): string {
-        return `[${new Date().toISOString()}] [${level}] ${msg}`;
+        return `[${new Date().toISOString()}] [${level}] ${scrubText(msg)}`;
     }
 
     public debug(msg: string) {

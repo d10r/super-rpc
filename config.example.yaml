@@ -1,13 +1,39 @@
 server:
   port: 4500
   dbPath: "/app/data/cache.db"
-  logLevel: "debug" # debug, info, warn, error
+  logLevel: "debug" # debug, info, warn, error, none
+
+  # metricsPort: 4510            # METRICS_PORT env overrides; 0 disables the metrics listener
+  # dbMaxBytes: 8589934592       # disk budget for the cache database, 8 GiB (MAX_CACHE_BYTES env)
+  # bodyLimit: 1048576           # max POST body in bytes
+  # maxConcurrent: 500           # in-flight request cap; excess gets HTTP 503 (MAX_CONCURRENT env)
+  # upstreamTimeoutMs: 30000     # shared deadline per upstream RPC element
+  # volatileTtlMs: 10000         # volatile memory tier TTL (CACHE_MAX_AGE env, seconds)
+  # volatileMaxEntries: 10000    # volatile memory tier entry cap (CACHE_MAX_ENTRIES env)
+  # volatileMaxBytes: 134217728  # volatile memory tier byte cap (128 MiB)
+  # maxSockets: 50        # upstream connection cap per origin (MAX_SOCKETS env)
+  # maxBatchSize: 100            # max elements per upstream JSON-RPC batch
+  # refreshIntervalMs: 30000     # identity/head/finality/probe refresh cadence
+  # shutdownTimeoutMs: 15000     # forced-exit budget on shutdown
 
 networks:
   - name: "base-mainnet"
     primary: "https://mainnet.base.org"
     fallback: "https://base-mainnet.arpc.x.superfluid.dev"
-    
+    # bucketWidth: 2000                  # log coverage bucket width in blocks
+    # finalityBlocks: 64                 # override built-in confirmation depth
+    # primaryLogsMode: "verified_watermark"  # or "archive_only"
+    # primaryLogsFromBlock: 0            # extra lower bound for primary log reads
+    # primaryLogsSafetyMargin: 10000     # blocks above earliestLogsBlock before primary serves logs
+    # genesisBlock: 0                    # first valid chain height if not zero
+
   - name: "optimism-sepolia"
     primary: "https://sepolia.optimism.io"
     fallback: "https://optimism-sepolia.arpc.x.superfluid.dev"
+
+  # Sole upstream (e.g. an Alchemy archive endpoint): all traffic uses it,
+  # no probing or failover against a second provider. Either key works;
+  # identical primary/fallback URLs are deduplicated to a sole upstream.
+  - name: "scroll-mainnet"
+    primary: "https://scroll-mainnet.g.alchemy.com/v2/<key>"
+    primaryLogsMode: "archive_only"

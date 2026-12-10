@@ -1,6 +1,9 @@
 # Super RPC
 
-High-performance EVM RPC proxy with caching, request coalescing, and automatic fallback to archival nodes.
+High-performance EVM RPC proxy with finality-aware durable caching, request
+coalescing, and pruning-aware routing to archival nodes. Single process:
+one Fastify HTTP server, one dedicated SQLite worker thread, an immutable
+disk tier for finalized data and a bounded volatile memory tier.
 
 ## Quick Start
 
@@ -11,6 +14,7 @@ docker compose up -d --build
 ```
 
 - **RPC**: `http://localhost:4500/<network-name>`
+- **Health**: `http://localhost:4500/health`
 - **Metrics**: `http://localhost:4510/metrics`
 
 ## Configuration
@@ -19,27 +23,90 @@ docker compose up -d --build
 server:
   port: 4500
   dbPath: "/app/data/cache.db"
-  logLevel: "info"
+  logLevel: "info"              # debug, info, warn, error, none
+  # metricsPort: 4510           # METRICS_PORT env overrides; 0 disables
+  # dbMaxBytes: 8589934592      # cache DB disk budget (8 GiB)
+  # bodyLimit: 1048576          # max POST body bytes
+  # maxConcurrent: 500          # 503 beyond this in-flight cap
+  # upstreamTimeoutMs: 30000
+  # volatileTtlMs: 10000        # volatile memory tier only
+  # volatileMaxEntries: 10000
+  # volatileMaxBytes: 134217728
+  # maxSockets: 50
+  # maxBatchSize: 100
+  # refreshIntervalMs: 30000
+  # shutdownTimeoutMs: 15000
 
 networks:
   - name: "base-mainnet"
-    primary: "https://..."
-    fallback: "https://..."
+    primary: "https://..."      # fast/pruning upstream
+    fallback: "https://..."     # archive upstream
+    # bucketWidth: 2000
+    # finalityBlocks: 64                # confirmation-depth override
+    # primaryLogsMode: "verified_watermark"  # or "archive_only"
+    # primaryLogsFromBlock: 0
+    # primaryLogsSafetyMargin: 10000
+    # genesisBlock: 0
+```
+
+`primary` and `fallback` keep their meaning when both are present; at least
+one is required. A sole upstream serves all traffic; identical URLs are
+deduplicated. `primaryLogsMode` selects the dual-provider log policy
+(`verified_watermark` default; `archive_only` never trusts primary log
+retention) and is ignored for sole-upstream networks.
+
+## Running
+
+```bash
+npm install
+npm run build
+node dist/index.js [config.yaml]    # or CONFIG_PATH env; default ./config.yaml
+npm start
+```
+
+Programmatic use (tests):
+
+```js
+const { createService } = require('./dist/index.js');
+const svc = await createService(config, { port: 0, metricsPort: 0 });
+await svc.ready;
+// ... svc.port, svc.metricsPort, svc.app, svc.proxy, svc.db
+await svc.close();
 ```
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `WORKERS` | CPU count | Cluster workers |
-| `METRICS_PORT` | 4510 | Metrics port |
-| `MAX_CONCURRENT` | 500 | Max concurrent requests per worker |
+| `CONFIG_PATH` | `./config.yaml` | Config file location (argv[2] wins) |
+| `METRICS_PORT` | 4510 | Metrics port (overrides `server.metricsPort`; `0` disables) |
+| `MAX_CONCURRENT` | 500 | Max in-flight requests before HTTP 503 |
 | `MAX_SOCKETS` | 50 | Max connections per upstream host |
-| `CACHE_MAX_AGE` | 10 | Cache TTL (seconds) |
-| `CACHE_MAX_ENTRIES` | 10000 | LRU memory cache size per worker |
+| `CACHE_MAX_AGE` | 10 | Volatile memory cache TTL (seconds) |
+| `CACHE_MAX_ENTRIES` | 10000 | Volatile memory cache max entries |
+| `MAX_CACHE_BYTES` | 8 GiB | Cache DB disk budget (overrides `server.dbMaxBytes`) |
+
+**Deprecated:** `WORKERS` no longer spawns cluster workers — the service is
+a single process and the variable is ignored (a warning is logged).
 
 ## Testing
 
 ```bash
-./scripts/test_rpc.sh http://localhost:4500 http://localhost:4510
+npm test        # unit/integration tests (test/*.test.cjs) against dist/
+npm run sim     # seeded sync simulator (test/sim.cjs)
+./scripts/test_rpc.sh http://localhost:4500 http://localhost:4510   # smoke test
 ```
+
+## Upgrading from v1
+
+- `WORKERS` is retired: the service runs a single process. Remove it from the
+  role/Compose env during cutover; old values are ignored with a warning.
+- The cache database is **not** migrated. If the configured `server.dbPath`
+  points at a legacy v1 file (identified by its `data(key,val,ts)` table), the
+  service leaves it untouched and transparently opens a `.v2` sibling
+  (`cache.db` → `cache.v2.db`) — the old file is preserved until operators
+  approve reclaiming it. Prefer keeping the same `dbPath`; pointing at a
+  fresh path works too.
+- Ensure room for archive warm-up plus WAL headroom before rollout; size the
+  volume and `MAX_CACHE_BYTES`/`server.dbMaxBytes` accordingly. Health and
+  metrics listeners are unchanged (`/health`, `:4510/metrics`).

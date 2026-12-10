@@ -1,151 +1,264 @@
-import cluster from 'cluster';
-import os from 'os';
-import Fastify from 'fastify';
-import { AggregatorRegistry } from 'prom-client';
-import { loadConfig } from './config';
-import { Cache } from './cache';
-import { ProxyService } from './proxy';
-import { Logger } from './logger';
+import process from 'node:process';
+import Fastify, { FastifyInstance } from 'fastify';
+import { Config, loadConfig, normalizeConfig } from './config';
+import { Logger, describeError, scrubText } from './logger';
 import { Metrics } from './metrics';
+import { CacheDb } from './db';
+import { ProxyService } from './proxy';
+import { LogsService } from './logs/cache';
 
-const NUM_WORKERS = parseInt(process.env.WORKERS || '0') || os.cpus().length;
-const METRICS_PORT = parseInt(process.env.METRICS_PORT || '4510');
+export { loadConfig, normalizeConfig } from './config';
+export type { Config, NetworkConfig, ServerConfig, PrimaryLogsMode } from './config';
+export { Logger, LogLevel, scrubText, describeError } from './logger';
+export { Metrics } from './metrics';
 
-if (cluster.isPrimary) {
-    const config = loadConfig('./config.yaml');
-    const logger = new Logger(config.server.logLevel);
+export interface ServiceOptions {
+    /** Listen host for the RPC port (default '0.0.0.0'). */
+    host?: string;
+    /** Override config.server.port; 0 picks an ephemeral port. */
+    port?: number;
+    /** Listen host for the metrics port (default '0.0.0.0'). */
+    metricsHost?: string;
+    /** Override config.server.metricsPort; 0 disables the metrics listener. */
+    metricsPort?: number;
+    logger?: Logger;
+    /** Dependency injection seams for tests; constructed when omitted. */
+    db?: CacheDb;
+    logs?: LogsService;
+    proxy?: ProxyService;
+}
 
-    logger.info(`Master ${process.pid} starting ${NUM_WORKERS} workers (rpc:${config.server.port}, metrics:${METRICS_PORT})`);
+export interface Service {
+    app: FastifyInstance;
+    metricsApp: FastifyInstance | null;
+    proxy: ProxyService;
+    db: CacheDb;
+    metrics: Metrics;
+    logger: Logger;
+    /** Bound RPC port (post-listen). */
+    port: number;
+    /** Bound metrics port, or null when disabled. */
+    metricsPort: number | null;
+    /** Resolves when every network finished identity bootstrap and its first finality/probe round. */
+    ready: Promise<void>;
+    close(): Promise<void>;
+}
 
-    for (let i = 0; i < NUM_WORKERS; i++) {
-        cluster.fork();
+/**
+ * Builds and starts the single-process service: RPC listener, metrics
+ * listener, ProxyService (Core), LogsService (Logs) and CacheDb (Storage).
+ * The caller owns lifecycle: `await service.close()` stops everything.
+ * A failed start unwinds whatever was already started.
+ */
+export async function createService(config: Config, options: ServiceOptions = {}): Promise<Service> {
+    const normalized = normalizeConfig(config, options.logger);
+    const logger = options.logger ?? new Logger(normalized.server.logLevel);
+    const { server } = normalized;
+
+    if (process.env.WORKERS !== undefined) {
+        logger.warn('WORKERS is deprecated and ignored — the service now runs as a single process.');
     }
 
-    // Crash-loop protection
-    const restartTimestamps: number[] = [];
-    const MAX_RESTARTS_PER_MINUTE = 10;
-
-    cluster.on('exit', (worker, code, signal) => {
-        logger.warn(`Worker ${worker.process.pid} died (${signal || code})`);
-
-        if (shuttingDown) return;
-
-        const now = Date.now();
-        restartTimestamps.push(now);
-        while (restartTimestamps.length > 0 && now - restartTimestamps[0] > 60_000) {
-            restartTimestamps.shift();
-        }
-
-        if (restartTimestamps.length > MAX_RESTARTS_PER_MINUTE) {
-            logger.error(`Workers crash-looping (${restartTimestamps.length} restarts in 60s) — exiting master`);
-            process.exit(1);
-        }
-
-        logger.info('Restarting worker...');
-        cluster.fork();
-    });
-
-    let shuttingDown = false;
-
-    for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-        process.on(sig, () => {
-            shuttingDown = true;
-            logger.info(`${sig} received — shutting down workers`);
-            for (const id in cluster.workers) {
-                cluster.workers[id]?.process.kill(sig);
-            }
-            setTimeout(() => process.exit(0), 16000).unref();
-        });
-    }
-
-    // --- Aggregated metrics server in master ---
-    const aggregatorRegistry = new AggregatorRegistry();
-    const metricsApp = Fastify();
-
-    metricsApp.get('/metrics', async (_request, reply) => {
-        reply.header('Content-Type', aggregatorRegistry.contentType);
-        return aggregatorRegistry.clusterMetrics();
-    });
-
-    metricsApp.listen({ port: METRICS_PORT, host: '0.0.0.0' }).then(() => {
-        logger.info(`Metrics server ready on port ${METRICS_PORT}`);
-    });
-
-} else {
-    const config = loadConfig('./config.yaml');
-    const logger = new Logger(config.server.logLevel);
     const metrics = new Metrics();
-    // Register IPC listener so master can aggregate metrics from this worker
-    new AggregatorRegistry();
-    const cache = new Cache(logger, config.server.dbPath);
-    const proxyService = new ProxyService(cache, logger, metrics);
 
-    const networkMap = new Map(config.networks.map(n => [n.name, n]));
+    // Populated as startup proceeds; the catch below unwinds in reverse order.
+    let db: CacheDb | undefined;
+    let logs: LogsService | undefined;
+    let proxy: ProxyService | undefined;
+    let metricsApp: FastifyInstance | undefined;
+    let app: FastifyInstance | undefined;
+    let refreshTimer: NodeJS.Timeout | undefined;
+    let ready: Promise<void>;
 
-    const app = Fastify({ bodyLimit: 1_048_576 });
+    try {
+        db = options.db ?? new CacheDb(server.dbPath, server.dbMaxBytes);
+        await db.ready;
 
-    app.post<{ Params: { networkName: string } }>('/:networkName', async (request, reply) => {
-        const { networkName } = request.params;
-        const network = networkMap.get(networkName);
+        logs = options.logs ?? new LogsService(db, { logger });
+        proxy = options.proxy ?? new ProxyService(
+            normalized.networks,
+            db,
+            metrics,
+            logger,
+            { logs, server },
+        );
 
-        if (!network) {
-            reply.code(404);
-            return { error: { code: -32602, message: "Network not found in config" } };
+        // First identity/finality/probe refresh now; then on a fixed cadence.
+        const refresh = () => {
+            Promise.resolve(proxy!.refresh()).catch((err: unknown) => {
+                logger.error(`proxy refresh failed: ${describeError(err)}`);
+            });
+        };
+        refresh();
+        refreshTimer = setInterval(refresh, server.refreshIntervalMs);
+        refreshTimer.unref();
+
+        ready = Promise.resolve(proxy.ready());
+        ready.catch((err: unknown) => {
+            logger.error(`initial upstream bootstrap failed: ${describeError(err)}`);
+        });
+
+        // --- metrics listener (separate port, as before) ---
+        const metricsPort = options.metricsPort ?? server.metricsPort;
+        const metricsHost = options.metricsHost ?? '0.0.0.0';
+        if (metricsPort > 0) {
+            metricsApp = Fastify();
+            const dbRef = db;
+            metricsApp.get('/metrics', async (_request, reply) => {
+                try {
+                    metrics.updateDbStats(await dbRef.stats());
+                } catch (err) {
+                    logger.warn(`db stats unavailable: ${describeError(err)}`);
+                }
+                reply.header('Content-Type', metrics.contentType);
+                return metrics.render();
+            });
+            await metricsApp.listen({ port: metricsPort, host: metricsHost });
         }
 
-        const body = request.body as any;
+        // --- RPC listener ---
+        app = Fastify({ bodyLimit: server.bodyLimit });
+        const networkMap = new Map(normalized.networks.map(n => [n.name, n]));
+        let activeRequests = 0;
+        const proxyRef = proxy;
 
-        if (Array.isArray(body)) {
-            return Promise.all(
-                body.map(single => proxyService.handleRequest(network, single))
-            );
+        app.post<{ Params: { networkName: string } }>('/:networkName', async (request, reply) => {
+            const { networkName } = request.params;
+            if (!networkMap.has(networkName)) {
+                reply.code(404);
+                return { error: { code: -32602, message: 'Network not found in config' } };
+            }
+            if (activeRequests >= server.maxConcurrent) {
+                reply.code(503);
+                return { error: { code: -32005, message: 'Service overloaded' } };
+            }
+
+            activeRequests += 1;
+            try {
+                const out = await proxyRef.handle(networkName, request.body);
+                if (out === null) {
+                    // All-notification batch: JSON-RPC requires no response.
+                    reply.code(204);
+                    return;
+                }
+                return out;
+            } finally {
+                activeRequests -= 1;
+            }
+        });
+
+        app.get('/health', async () => {
+            return {
+                status: 'OK',
+                activeRequests,
+                pid: process.pid,
+                networks: proxyRef.health(),
+            };
+        });
+
+        const host = options.host ?? '0.0.0.0';
+        const port = options.port ?? server.port;
+        await app.listen({ port, host });
+    } catch (err) {
+        // Partial startup: unwind whatever came up, then rethrow (scrubbed).
+        clearInterval(refreshTimer);
+        for (const fn of [
+            () => app?.close(),
+            () => metricsApp?.close(),
+            () => proxy?.close(),
+            () => logs?.close(),
+            () => db?.close(),
+        ]) {
+            try { await fn(); } catch { /* best-effort unwind */ }
         }
+        throw new Error(`service startup failed: ${describeError(err)}`, { cause: err });
+    }
 
-        return proxyService.handleRequest(network, body);
-    });
+    const boundPort = (app.server.address() as { port: number } | null)?.port ?? server.port;
+    const boundMetricsPort = metricsApp
+        ? ((metricsApp.server.address() as { port: number } | null)?.port ?? (options.metricsPort ?? server.metricsPort))
+        : null;
 
-    app.get('/health', async () => {
-        return { status: "OK", activeRequests: proxyService.activeRequests, pid: process.pid };
-    });
-
-    const start = async () => {
-        try {
-            await app.listen({ port: config.server.port, host: '0.0.0.0' });
-            logger.info(`Worker ${process.pid} ready`);
-        } catch (err: any) {
-            logger.error(`Worker ${process.pid} failed to start: ${err.message}`);
-            process.exit(1);
+    let closePromise: Promise<void> | null = null;
+    const close = (): Promise<void> => {
+        if (!closePromise) {
+            closePromise = (async () => {
+                clearInterval(refreshTimer);
+                const errors: unknown[] = [];
+                const attempt = async (fn: () => Promise<unknown> | undefined) => {
+                    try { await fn(); } catch (e) { errors.push(e); }
+                };
+                await attempt(() => app!.close());
+                if (metricsApp) await attempt(() => metricsApp!.close());
+                await attempt(() => proxy!.close());
+                await attempt(() => logs!.close());
+                await attempt(() => db!.close());
+                if (errors.length > 0) {
+                    throw errors[0];
+                }
+            })();
         }
+        return closePromise;
     };
 
-    function gracefulShutdown(signal: string) {
-        logger.info(`Worker ${process.pid}: ${signal} — draining`);
-        app.close().then(() => {
-            cache.close();
-            process.exit(0);
-        });
+    logger.info(`super-rpc ready (rpc:${boundPort}, metrics:${boundMetricsPort ?? 'disabled'})`);
 
-        setTimeout(() => {
-            logger.warn(`Worker ${process.pid}: shutdown timeout — forcing exit`);
-            cache.close();
+    return {
+        metricsApp: metricsApp ?? null,
+        app,
+        proxy,
+        db,
+        metrics,
+        logger,
+        port: boundPort,
+        metricsPort: boundMetricsPort,
+        ready,
+        close,
+    };
+}
+
+/** CLI entry: `node dist/index.js [configPath]` (CONFIG_PATH env, default ./config.yaml). */
+export async function main(): Promise<Service> {
+    const configPath = process.argv[2] ?? process.env.CONFIG_PATH ?? './config.yaml';
+    const config = loadConfig(configPath);
+    const service = await createService(config);
+
+    let closing = false;
+    const shutdown = (signal: string) => {
+        if (closing) return;
+        closing = true;
+        service.logger.info(`${signal} received — draining`);
+        const killer = setTimeout(() => {
+            service.logger.error('shutdown timeout — forcing exit');
             process.exit(1);
-        }, 15000).unref();
-    }
-
-    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-
+        }, config.server.shutdownTimeoutMs);
+        killer.unref();
+        service.close().then(
+            () => { clearTimeout(killer); process.exit(0); },
+            (err: unknown) => {
+                service.logger.error(`shutdown error: ${describeError(err)}`);
+                process.exit(1);
+            },
+        );
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('uncaughtException', (err) => {
-        logger.error(`Uncaught exception: ${err.message}`);
-        if (err.message && err.message.startsWith('SQLITE_')) {
-            logger.warn(`Non-fatal SQLite error, continuing with memory cache`);
-            return;
-        }
-        gracefulShutdown('uncaughtException');
+        service.logger.error(`Uncaught exception: ${scrubText(err.stack ?? err.message)}`);
+        shutdown('uncaughtException');
     });
     process.on('unhandledRejection', (reason) => {
-        logger.error(`Unhandled rejection: ${reason}`);
+        service.logger.error(`Unhandled rejection: ${describeError(reason)}`);
     });
 
-    start();
+    return service;
+}
+
+if (require.main === module) {
+    main().catch((err: unknown) => {
+        // Service logger may not exist yet; use a fresh one so the fatal
+        // line still passes through the URL scrubber.
+        new Logger().error(`fatal startup error: ${describeError(err)}`);
+        process.exit(1);
+    });
 }

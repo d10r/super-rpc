@@ -5,10 +5,11 @@ services:
       - "4500:4500"
       - "4510:4510"
     environment:
-      - WORKERS=2
+      # WORKERS is retired: the service runs as a single process.
       - METRICS_PORT=4510
       - MAX_CONCURRENT=500
       - MAX_SOCKETS=50
+      - MAX_CACHE_BYTES=8589934592
       - CACHE_MAX_AGE=10
       - CACHE_MAX_ENTRIES=10000
     volumes:
