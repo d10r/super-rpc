@@ -1,13 +1,13 @@
 import {
-    CacheDbLike, ClassifiedError, ERR, LogRole, LogRoute, LogsContext, LogsHandler,
+    CacheDbLike, ERR, LogRole, LogRoute, LogsContext, LogsHandler,
     RpcCall, RpcErrorShape, RpcReply,
     isRpcError, rpcError, rpcResult,
 } from './rpc';
 import { NetworkConfig } from './config';
 import { Logger } from './logger';
-import { Metrics } from './metrics';
+import { SelectorForm, Upstream, classifyReply, synthError } from './upstream';
+import { Metrics, metricMethod } from './metrics';
 import { createHash } from 'crypto';
-import { Upstream, classifyReply, synthError } from './upstream';
 import {
     BlockSelector, NormalizedCall, normalizeCall, parseQuantityToNumber, selectorWire, stableStringify,
 } from './normalize';
@@ -38,6 +38,12 @@ interface ServerOpts {
     volatileMaxEntries?: number;
     volatileMaxBytes?: number;
     maxSockets?: number;
+    // ingress bounds: max JSON-RPC elements per client batch and total
+    // in-flight elements across all requests
+    maxBatchElements?: number;
+    maxActiveElements?: number;
+    // server.refreshIntervalMs flows through; used for snapshot expiry
+    refreshIntervalMs?: number;
 }
 
 export interface ProxyServiceOpts {
@@ -66,12 +72,6 @@ const CAP_FOR: Record<string, Capability> = {
 
 const VOLATILE_TTL_MS = 4_000;
 const TXLIST_CACHE_MAX = 4096;
-const KNOWN_METHODS = new Set([...DURABLE, ...VOLATILE_SELECTOR, 'eth_getLogs', 'eth_blockNumber',
-    'eth_chainId', 'net_version', 'eth_gasPrice', 'eth_sendRawTransaction', 'web3_clientVersion']);
-
-function metricMethod(m: string): string {
-    return KNOWN_METHODS.has(m) ? m : 'other';
-}
 
 interface StoredPoint {
     result: unknown;
@@ -159,6 +159,13 @@ interface NetState {
     ready: boolean;
     failedReason?: string;
     booting?: Promise<void>;
+    // false when network_meta could not be read or committed — the durable
+    // tier (point rows, canonical headers) is then fully bypassed so an
+    // unknown generation can never revive or reuse rows
+    metaOk: boolean;
+    // serializes metaPut writes so a newer checkpoint can't be overwritten
+    // by an older in-flight one
+    persistTail?: Promise<void>;
     // primary is canonically anchored at the finalized snapshot hash
     anchored: boolean;
     // persisted checkpoint retained across restarts; only overwritten by a
@@ -170,6 +177,8 @@ interface NetState {
     netVersion?: string;
     // small recent tx-list cache for receipt/tx validation (canonical only)
     txLists: Map<string, { height: number; hash: string; txs: string[] }>;
+    // last time an upstream head observation advanced (head-age metric)
+    headAt: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +265,10 @@ export class ProxyService {
     private readonly readyPromise: Promise<void>;
     private readonly logsHandler?: LogsHandler;
     private inflight = new Map<string, Promise<RpcReply>>();
+    private readonly stateForms = new WeakMap<Upstream, SelectorForm>();
     private _activeRequests = 0;
+    private _activeElements = 0;
+    private refreshing?: Promise<void>;
     private closed = false;
 
     constructor(
@@ -316,7 +328,8 @@ export class ProxyService {
             );
             const net: NetState = {
                 cfg, primary, archive, auth, generation: 0, logEpoch: 0,
-                wms, ready: false, anchored: false, metaF: 0, metaHash: '', txLists: new Map(),
+                wms, ready: false, anchored: false, metaOk: true, metaF: 0, metaHash: '',
+                txLists: new Map(), headAt: Date.now(),
             };
             this.nets.set(cfg.name, net);
         }
@@ -334,7 +347,10 @@ export class ProxyService {
     }
 
     private netNsBase(net: NetState): string {
-        return `${net.cfg.name}:c${net.identity?.chainId ?? 0}`;
+        // chain identity = chainId AND genesis hash — distinct chains sharing a
+        // chainId can never read each other's rows, and rows written by
+        // releases that did not bind genesis are unreachable
+        return `${net.cfg.name}:c${net.identity?.chainId ?? 0}:${(net.identity?.genesisHash ?? '').slice(0, 12)}`;
     }
 
     private pointNs(net: NetState): string {
@@ -364,7 +380,11 @@ export class ProxyService {
             net.booting = this.bootstrap(net).catch(e => {
                 net.failedReason = (e as Error).message;
                 this.logger.error(`[${net.cfg.name}] bootstrap failed: ${net.failedReason}`);
-            }).finally(() => { /* keep net.booting for retry via refresh */ });
+            }).finally(() => {
+                // drop the settled handle: a failed bootstrap must be retried
+                // by the next request/refresh, not cached forever
+                net.booting = undefined;
+            });
         }
         return net.booting;
     }
@@ -406,9 +426,15 @@ export class ProxyService {
             }
         }
 
-        // persisted identity/generation (stable across refresh/restart)
+        // persisted identity/generation (stable across refresh/restart).
+        // A meta read failure is not "no rows": the true generation is then
+        // unknown, so the durable tier is disabled for this run rather than
+        // risk reviving rows under a colliding namespace.
         const metaKey = `net:${net.cfg.name}`;
-        const persisted = parsePersistedNet(await this.db.metaGet(metaKey).catch(() => undefined));
+        const persisted = await this.db.metaGet(metaKey).then(parsePersistedNet, () => {
+            net.metaOk = false;
+            return undefined;
+        });
         if (persisted && persisted.chainId === authChainId && persisted.genesisHash === authGenesis) {
             net.generation = persisted.generation;
             net.logEpoch = persisted.logEpoch;
@@ -426,6 +452,9 @@ export class ProxyService {
             genesis,
             depthOverride: net.cfg.finalityBlocks,
             initialGeneration: net.generation,
+            // a snapshot unverified for several refresh cadences stops being a
+            // basis for durable reads entirely
+            maxSnapshotAgeMs: Math.max(60_000, 3 * (this.serverOpts.refreshIntervalMs ?? 30_000)),
             onConflict: reason => {
                 net.generation++;
                 net.logEpoch++;
@@ -489,7 +518,7 @@ export class ProxyService {
     }
 
 
-    private async persistNet(net: NetState): Promise<void> {
+    private persistNet(net: NetState): Promise<void> {
         const snap = net.fin?.snapshot;
         if (snap) {
             // only a verified adopted snapshot may update the persisted
@@ -498,7 +527,10 @@ export class ProxyService {
             net.metaHash = snap.hash;
             net.metaMode = snap.mode;
         }
-        await this.db.metaPut(`net:${net.cfg.name}`, {
+        // capture the row now but write it behind prior writes: serialized
+        // order means the newest checkpoint always lands last, never an older
+        // in-flight write clobbering a newer generation
+        const row: PersistedNet = {
             chainId: net.identity?.chainId ?? 0,
             genesisHash: net.identity?.genesisHash ?? '',
             generation: net.generation,
@@ -506,7 +538,18 @@ export class ProxyService {
             F: net.metaF,
             finalizedHash: net.metaHash,
             mode: net.metaMode,
-        } satisfies PersistedNet).catch(() => undefined);
+        };
+        const tail = net.persistTail ?? Promise.resolve();
+        const p = tail.then(() => this.db.metaPut(`net:${net.cfg.name}`, row)).then(
+            () => { net.metaOk = true; },
+            () => {
+                // uncommitted metadata: a later restart could revive a stale
+                // generation — stop trusting the durable tier until a write lands
+                net.metaOk = false;
+                this.logger.warn(`[${net.cfg.name}] network_meta write failed — durable reads disabled`);
+            });
+        net.persistTail = p;
+        return p;
     }
 
     private bumpLogEpoch(name: string): void {
@@ -519,22 +562,34 @@ export class ProxyService {
 
     // ---------------------------------------------------------------- health
 
-    public async refresh(): Promise<void> {
+    public refresh(): Promise<void> {
+        // serialize: overlapping refreshes would race finality adoption,
+        // anchor checks and probe rounds
+        if (!this.refreshing) {
+            this.refreshing = this.refreshAll().finally(() => { this.refreshing = undefined; });
+        }
+        return this.refreshing;
+    }
+
+    private async refreshAll(): Promise<void> {
         for (const net of this.nets.values()) {
             try {
                 await this.ensureBoot(net);
-                if (!net.ready) continue;
+                if (!net.ready || !net.fin) continue;
                 // heads
                 for (const u of [net.auth, net.primary]) {
                     if (!u || u.quarantined) continue;
                     const [r] = await u.sendRpc([{ method: 'eth_blockNumber' }]).catch(() => [] as RpcReply[]);
                     if (r && !isRpcError(r)) {
                         const h = parseQuantityToNumber(r.result);
-                        if (h !== undefined) u.head = h;
+                        if (h !== undefined) {
+                            if (u.head !== h) { u.head = h; net.headAt = Date.now(); }
+                            this.metrics.setHeadAgeSeconds?.(net.cfg.name, Math.max(0, (Date.now() - net.headAt) / 1000));
+                        }
                     }
                 }
-                await net.fin!.refresh();
-                const snap = net.fin!.snapshot;
+                await net.fin.refresh();
+                const snap = net.fin.snapshot;
                 if (snap) {
                     net.generation = snap.generation;
                     this.metrics.setFinality?.(net.cfg.name, snap.mode, snap.F, Math.max(0, (Date.now() - snap.checkedAt) / 1000));
@@ -563,7 +618,10 @@ export class ProxyService {
                 logEpoch: net.logEpoch,
                 primaryAnchored: net.anchored,
                 primaryLogsFloor: net.wms ? net.wms.primaryLogsFloor() : undefined,
-                eligibleForPrimaryLogs: net.wms ? net.wms.primaryLogsFloor() !== Infinity : false,
+                // diagnostic only: under the strict delivery contract the
+                // primary never serves client log reads in dual mode — a
+                // finite floor reflects probe evidence, not read eligibility
+                eligibleForPrimaryLogs: false,
                 finality: snap ? {
                     mode: snap.mode, depth: snap.depth, F: snap.F,
                     ageSec: Math.max(0, Math.round((Date.now() - snap.checkedAt) / 1000)),
@@ -602,19 +660,33 @@ export class ProxyService {
 
         interface Item { call?: RpcCall; id: unknown; notify: boolean; }
         const parsed: Item[] = items.map(it => {
-            const id = it && typeof it === 'object' && 'id' in it ? it.id : undefined;
-            const notify = !(it && typeof it === 'object' && 'id' in it);
-            const method = it && typeof it === 'object' && 'method' in it && typeof it.method === 'string' ? it.method : undefined;
-            const params = it && typeof it === 'object' && 'params' in it && Array.isArray(it.params) ? it.params : undefined;
-            if (!method) return { id: id ?? null, notify, call: undefined };
-            return { id: id ?? null, notify, call: { method, params } };
+            const isObj = !!it && typeof it === 'object';
+            const id = isObj && 'id' in it ? it.id : undefined;
+            const method = isObj && 'method' in it && typeof it.method === 'string' ? it.method : undefined;
+            const rawParams = isObj && 'params' in it ? it.params : undefined;
+            const idOk = id === undefined || id === null || typeof id === 'string' || typeof id === 'number';
+            const shapeOk = isObj && 'jsonrpc' in it && it.jsonrpc === '2.0' &&
+                method !== undefined && idOk && (rawParams === undefined || Array.isArray(rawParams));
+            if (!shapeOk) {
+                // malformed member (incl. missing jsonrpc/method or non-array
+                // params) is an Invalid Request with a reply, never a
+                // silently-dropped notification
+                return { id: idOk ? (id ?? null) : null, notify: false, call: undefined };
+            }
+            return { id: id ?? null, notify: id === undefined, call: { method, params: rawParams } };
         });
 
-        if (this._activeRequests >= this.maxConcurrent) {
+        const maxBatch = this.serverOpts.maxBatchElements ?? 256;
+        if (items.length > maxBatch) {
+            return { jsonrpc: '2.0', id: null, error: { code: ERR.INVALID_REQUEST, message: 'batch too large' } };
+        }
+        const maxElements = this.serverOpts.maxActiveElements ?? Math.max(this.maxConcurrent * 4, 2048);
+        if (this._activeRequests >= this.maxConcurrent || this._activeElements + items.length > maxElements) {
             const replies = parsed.filter(p => !p.notify).map(p => wire(p.id, rpcError(ERR.OVERLOADED, 'server overloaded')));
             return single ? replies[0] : replies;
         }
         this._activeRequests++;
+        this._activeElements += items.length;
         try {
             await this.ensureBoot(net);
             if (!net.ready) {
@@ -632,6 +704,7 @@ export class ProxyService {
             return single ? out[0] : out;
         } finally {
             this._activeRequests--;
+            this._activeElements -= items.length;
         }
     }
 
@@ -686,9 +759,12 @@ export class ProxyService {
         if (DURABLE.has(method) || VOLATILE_SELECTOR.has(method)) {
             return this.callPoint(net, gen, call, batch);
         }
-        // mutations & unknown: forward once to the configured default
+        // mutations & unknown: forward once to the configured default, outside
+        // the read batcher — an element must never be replayed (no array ->
+        // singles resend), so it goes out as its own one-shot send
         const up = (net.primary && !net.primary.quarantined && !net.primary.coolingDown) ? net.primary : net.auth;
-        return batch.enqueue(up, call);
+        const res = await this.sendTo(net, up, [call], { allowReplay: false });
+        return res[0] ?? synthError({ kind: 'malformed', fallback: true, splittable: false, terminal: false });
     }
 
     // ---------------------------------------------------------------- points
@@ -720,10 +796,13 @@ export class ProxyService {
         }
         const ns = this.pointNs(net);
         const key = `${v.key}@${hash}`;
-        const stored = await this.db.pointGet(ns, call.method, key).catch(() => undefined);
+        const stored = net.metaOk
+            ? await this.db.pointGet(ns, call.method, key).catch(() => undefined)
+            : undefined;
         if (isStoredPoint(stored) && stored.hash === hash && net.generation === gen) {
             this.metrics.cacheRequest?.(net.cfg.name, metricMethod(call.method), 'durable', 'hit');
             this.metrics.cacheHit?.(net.cfg.name, metricMethod(call.method));
+            this.metrics.latency?.(net.cfg.name, metricMethod(call.method), 'cache', 0);
             return rpcResult(stored.result);
         }
         return this.singleflight(net, `sf:${ns}:${call.method}:${key}`,
@@ -733,29 +812,53 @@ export class ProxyService {
     private async fetchDurable(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
         height: number, hash: string, key: string, batch: Batch): Promise<RpcReply> {
         const cap = CAP_FOR[call.method] ?? 'blocks';
-        const F = net.fin!.snapshot!.F;
-        const primaryOk = net.primary && !net.primary.quarantined && !net.primary.coolingDown &&
-            net.wms!.route(cap, height, F) === 'primary';
-        const candidates: Upstream[] = [];
-        if (primaryOk) candidates.push(net.primary!);
-        if (net.archive) candidates.push(net.archive);
-        if (!candidates.length && net.primary) candidates.push(net.primary);
+        // Delivery contract: only the canonical authority may serve durable
+        // reads. Nothing else is provably complete per-query — a matching
+        // (height,hash) header does not prove the tx list, and receipts/state
+        // have no cheap completeness proof. A sole configured upstream IS
+        // the authority.
+        const dual = !!(net.primary && net.archive && net.primary !== net.archive);
+        const candidates: Upstream[] = dual ? [net.archive!] : [net.auth];
 
         let lastErr: RpcErrorShape | undefined;
         for (const up of candidates) {
-            const params = v.params.slice();
-            params[v.selectorIndex ?? params.length - 1] = this.wireSelector(net, up, call.method, v.selector!, height, hash);
-            const reply = await batch.enqueue(up, { method: call.method, params });
+            // Selector spellings, preferred first. On a clearly unsupported
+            // selector the SAME request retries the next spelling — a first
+            // caller must not eat a provider's missing EIP-1898 support, and
+            // only a working spelling is learned.
+            const forms = this.selectorForms(up, call.method);
+            let reply: RpcReply | undefined;
+            for (const form of forms) {
+                if (form === 'number' && v.selector!.kind === 'hash' &&
+                    !(await this.certifiedNumberSelector(net, height, hash))) {
+                    continue; // hash->number needs a FRESH canonical mapping
+                }
+                const params = v.params.slice();
+                params[v.selectorIndex ?? params.length - 1] = selectorWire(v.selector!, { height, hash }, form);
+                reply = await batch.enqueue(up, { method: call.method, params });
+                const c0 = isRpcError(reply) ? classifyReply(reply) : undefined;
+                const unsupported = !!c0 && (c0.kind === 'unsupported_selector' || c0.kind === 'invalid_request');
+                if (!unsupported) {
+                    this.learnSelectorForm(up, call.method, form); // learn only what worked
+                    break;
+                }
+                reply = undefined;
+            }
+            if (!reply) {
+                lastErr = { code: ERR.UNAVAILABLE, message: 'no supported selector spelling' };
+                continue;
+            }
             if (!isRpcError(reply)) {
-                const check = await this.validatePoint(net, call.method, reply.result, height, hash, v);
+                const check = await this.validatePoint(net, call.method, reply.result, height, hash, v, gen);
                 if (check === 'ok') {
-                    if (net.generation === gen) {
+                    if (net.generation !== gen) {
+                        return rpcError(ERR.UNAVAILABLE, 'finality changed during fill, retry');
+                    }
+                    if (net.metaOk) {
                         const value: StoredPoint = { result: reply.result, height, hash };
                         await this.db.pointPut(this.pointNs(net), call.method, key, value).catch(() => undefined);
                         this.metrics.cacheRequest?.(net.cfg.name, metricMethod(call.method), 'durable', 'miss');
                         this.metrics.cacheMiss?.(net.cfg.name, metricMethod(call.method));
-                    } else {
-                        return rpcError(ERR.UNAVAILABLE, 'finality changed during fill, retry');
                     }
                     return reply;
                 }
@@ -768,49 +871,68 @@ export class ProxyService {
                 continue;
             }
             const cls = classifyReply(reply)!;
-            if (cls.kind === 'unsupported_selector' || cls.kind === 'unsupported_method') {
-                this.learnSelector(up, call.method, cls);
-            }
             if (cls.terminal) {
                 if (cls.kind === 'revert') return { error: reply.error }; // propagate real reverts verbatim
                 return reply;
             }
-            net.wms!.noteError(cap, cls, height);
+            // retention evidence comes only from the provider the watermarks
+            // describe — an authority failure must never move primary bounds
+            if (up.role !== 'archive') net.wms!.noteError(cap, cls, height);
             lastErr = reply.error;
         }
         return rpcError(ERR.UNAVAILABLE, lastErr?.message ?? 'no complete result available');
     }
 
-    // Provider's preferred wire spelling for a resolved canonical target.
-    private wireSelector(net: NetState, up: Upstream, method: string, sel: BlockSelector,
-        height: number, hash: string): unknown {
-        const resolved = { height, hash };
+    // Selector spellings to try for a resolved canonical target, preferred
+    // form first and the rest in canonical order (eip1898 -> hash -> number).
+    // The learned form comes first; on a clearly unsupported reply the SAME
+    // request descends the chain, and only a working spelling is learned.
+    private selectorForms(up: Upstream, method: string): SelectorForm[] {
         if (BLOCK_METHODS.has(method)) {
-            return method === 'eth_getBlockByHash' ? resolved.hash : '0x' + height.toString(16);
+            // hash-only methods pin the bare hash; by-number takes a quantity
+            return [method === 'eth_getBlockByNumber' ? 'number' : 'hash'];
         }
-        if (method === 'eth_getBlockReceipts') {
-            const form = up.receiptsForm ?? 'eip1898';
-            return selectorWire(sel, resolved, form);
+        if (method === 'eth_getBlockReceipts' || DURABLE_STATE.has(method)) {
+            const learned = method === 'eth_getBlockReceipts'
+                ? (up.receiptsForm ?? 'eip1898')
+                : (this.stateForms.get(up) ?? 'eip1898');
+            const order: SelectorForm[] = ['eip1898', 'hash', 'number'];
+            return [learned, ...order.filter(f => f !== learned)];
         }
-        return selectorWire(sel, resolved, up.supportsEip1898 === false ? 'number' : 'eip1898');
+        return ['eip1898'];
     }
 
-    private learnSelector(up: Upstream, method: string, cls: ClassifiedError): void {
+    // Learn ONLY the spelling that produced a non-unsupported reply — never
+    // advance past a failure (a permanently remembered fallback is fine;
+    // a permanently remembered WRONG form is not).
+    private learnSelectorForm(up: Upstream, method: string, form: SelectorForm): void {
         if (method === 'eth_getBlockReceipts') {
-            // try the next selector spelling next time
-            up.receiptsForm = up.receiptsForm === 'eip1898' ? 'hash' : up.receiptsForm === 'hash' ? 'number' : 'number';
-        } else if (DURABLE_STATE.has(method) || VOLATILE_SELECTOR.has(method)) {
-            if (cls.kind === 'unsupported_selector' || cls.kind === 'invalid_request') {
-                up.supportsEip1898 = false; // fall back to numeric selectors
-            }
+            up.receiptsForm = form;
+            return;
         }
+        if (DURABLE_STATE.has(method)) {
+            this.stateForms.set(up, form);
+            up.supportsEip1898 = form === 'eip1898';
+        }
+    }
+
+    // A hash selector may only be sent as a bare number when the authority
+    // FRESHLY confirms that height still maps to that hash — a cached pointer
+    // could pin a pre-reorg mapping and silently serve a different block.
+    private async certifiedNumberSelector(net: NetState, height: number, hash: string): Promise<boolean> {
+        const [r] = await net.auth.sendRpc([
+            { method: 'eth_getBlockByNumber', params: ['0x' + height.toString(16), false] },
+        ]).catch((): RpcReply[] => []);
+        const ref = r && !isRpcError(r) ? parseBlockRef(r.result) : undefined;
+        return !!ref && ref.height === height && ref.hash === hash;
     }
 
     // ------------------------------------------- canonical header resolution
 
     private async canonicalHashAt(net: NetState, height: number): Promise<string | undefined> {
         const ns = this.pointNs(net);
-        const h = await this.db.headerGet(ns, { height }).catch(() => undefined);
+        const F = net.fin?.snapshot?.F;
+        const h = net.metaOk ? await this.db.headerGet(ns, { height }).catch(() => undefined) : undefined;
         if (h && h.height === height) return h.hash;
         const [reply] = await net.auth.sendRpc([
             { method: 'eth_getBlockByNumber', params: ['0x' + height.toString(16), false] },
@@ -818,7 +940,11 @@ export class ProxyService {
         if (!reply || isRpcError(reply) || reply.result === null) return undefined;
         const blk = parseBlockRef(reply.result);
         if (!blk || blk.height !== height) return undefined;
-        await this.db.headerPut(ns, { height: blk.height, hash: blk.hash, parentHash: blk.parentHash }).catch(() => undefined);
+        // only FINALIZED heights may persist: an unfinalized header committed
+        // now could become stale-finalized after a tip reorg
+        if (net.metaOk && F !== undefined && height <= F) {
+            await this.db.headerPut(ns, { height: blk.height, hash: blk.hash, parentHash: blk.parentHash }).catch(() => undefined);
+        }
         return blk.hash;
     }
 
@@ -826,7 +952,7 @@ export class ProxyService {
         Promise<{ kind: 'finalized' | 'canonical' | 'orphan' | 'unknown'; height?: number }> {
         const F = net.fin?.snapshot?.F;
         const ns = this.pointNs(net);
-        const known = await this.db.headerGet(ns, { hash }).catch(() => undefined);
+        const known = net.metaOk ? await this.db.headerGet(ns, { hash }).catch(() => undefined) : undefined;
         if (known) {
             return { kind: F !== undefined && known.height <= F ? 'finalized' : 'canonical', height: known.height };
         }
@@ -891,6 +1017,7 @@ export class ProxyService {
         if (hit !== undefined) {
             this.metrics.cacheRequest?.(net.cfg.name, mm, 'volatile', 'hit');
             this.metrics.cacheHit?.(net.cfg.name, mm);
+            this.metrics.latency?.(net.cfg.name, mm, 'cache', 0);
             return Promise.resolve(hit as RpcReply);
         }
         this.metrics.cacheRequest?.(net.cfg.name, mm, 'volatile', 'miss');
@@ -947,10 +1074,26 @@ export class ProxyService {
     // --------------------------------------------------------------- tx path
 
     private async txLookup(net: NetState, gen: number, call: RpcCall, v: NormalizedCall, batch: Batch): Promise<RpcReply> {
-        const candidates: Upstream[] = [];
-        if (net.primary && !net.primary.quarantined && !net.primary.coolingDown) candidates.push(net.primary);
-        if (net.archive && net.archive !== net.primary) candidates.push(net.archive);
-        if (!candidates.length) candidates.push(net.auth);
+        const ns = this.pointNs(net);
+        // durable read: the row is keyed by requested tx hash and carries the
+        // admitted canonical pointer — re-verify it is still finalized-canonical
+        // under the live view before serving (never trust the stored height)
+        if (net.metaOk) {
+            const stored = await this.db.pointGet(ns, call.method, v.key).catch(() => undefined);
+            if (isStoredPoint(stored) && net.generation === gen) {
+                const canon = await this.resolveBlockHash(net, stored.hash);
+                if (canon.kind === 'finalized') {
+                    this.metrics.cacheRequest?.(net.cfg.name, metricMethod(call.method), 'durable', 'hit');
+                    this.metrics.cacheHit?.(net.cfg.name, metricMethod(call.method));
+                    this.metrics.latency?.(net.cfg.name, metricMethod(call.method), 'cache', 0);
+                    return rpcResult(stored.result);
+                }
+            }
+        }
+        // tx bodies — receipt fields, logs, input — cannot be proven complete
+        // by membership alone, so in dual mode only the authority serves them
+        const dual = !!(net.primary && net.archive && net.primary !== net.archive);
+        const candidates: Upstream[] = [dual ? net.archive! : net.auth];
 
         const F = net.fin?.snapshot?.F;
         let nullReply: RpcReply | undefined;
@@ -967,12 +1110,10 @@ export class ProxyService {
                 const res = r.result as Record<string, unknown>;
                 const bh = typeof res.blockHash === 'string' ? res.blockHash.toLowerCase() : '';
                 const height = parseQuantityToNumber(res.blockNumber);
-                if (F !== undefined && height !== undefined && height <= F && bh) {
-                    const key = `${v.key}@${bh}`;
+                if (F !== undefined && height !== undefined && height <= F && bh &&
+                    net.generation === gen && net.metaOk) {
                     const value: StoredPoint = { result: r.result, height, hash: bh };
-                    if (net.generation === gen) {
-                        await this.db.pointPut(this.pointNs(net), call.method, key, value).catch(() => undefined);
-                    }
+                    await this.db.pointPut(ns, call.method, v.key, value).catch(() => undefined);
                 }
                 return r;
             }
@@ -987,7 +1128,11 @@ export class ProxyService {
         Promise<'ok' | 'pending' | 'bad'> {
         if (!result || typeof result !== 'object') return 'bad';
         const o = result as Record<string, unknown>;
-        const th = typeof o.transactionHash === 'string' ? o.transactionHash.toLowerCase() : undefined;
+        // the tx's own hash field differs per method: receipts carry
+        // transactionHash, transaction objects carry hash
+        const hashField = method === 'eth_getTransactionByHash' ? 'hash' : 'transactionHash';
+        const hv = o[hashField];
+        const th = typeof hv === 'string' ? hv.toLowerCase() : undefined;
         const bh = typeof o.blockHash === 'string' ? o.blockHash.toLowerCase() : undefined;
         const bn = parseQuantityToNumber(o.blockNumber);
         if (th !== txHash) return 'bad';
@@ -996,20 +1141,26 @@ export class ProxyService {
         if (canon.kind === 'finalized' || canon.kind === 'canonical') {
             const F = net.fin?.snapshot?.F;
             if (F === undefined || bn > F) return 'pending';
+            // the claimed height must agree with the canonical resolution of
+            // the claimed block hash
+            if (canon.height !== undefined && canon.height !== bn) return 'bad';
             // membership + index check against the canonical tx list
             const txs = await this.canonicalTxs(net, bh, bn);
-            if (txs) {
-                const idx = parseQuantityToNumber(o.transactionIndex);
-                if (idx === undefined || txs[idx] !== txHash) return 'bad';
-            }
+            if (!txs) return 'pending'; // unverifiable: serve, never admit
+            const idx = parseQuantityToNumber(o.transactionIndex);
+            if (idx === undefined || txs[idx] !== txHash) return 'bad';
             return 'ok';
         }
-        return canon.kind === 'orphan' ? 'pending' : 'pending';
+        return 'pending'; // orphan/unknown: passthrough semantics, never durable
     }
 
     private async canonicalTxs(net: NetState, hash: string, height: number): Promise<string[] | undefined> {
         const cached = net.txLists.get(hash);
         if (cached) { net.txLists.delete(hash); net.txLists.set(hash, cached); return cached.txs; }
+        // namespace/generation sampled BEFORE the upstream await — a reorg
+        // mid-flight must not let this reply publish under a newer epoch
+        const gen0 = net.generation;
+        const ns0 = this.pointNs(net);
         const [reply] = await net.auth.sendRpc([
             { method: 'eth_getBlockByHash', params: [hash, false] },
         ]).catch((): RpcReply[] => []);
@@ -1023,13 +1174,19 @@ export class ProxyService {
             if (k !== undefined) net.txLists.delete(k);
         }
         net.txLists.set(hash, { height, hash, txs });
+        // the authority block reply already proved this header — persist it
+        // (same gate as the BLOCK_METHODS validate path)
+        const F = net.fin?.snapshot?.F;
+        if (net.metaOk && net.generation === gen0 && F !== undefined && height <= F) {
+            await this.db.headerPut(ns0, { height, hash, parentHash: blk.parentHash }).catch(() => undefined);
+        }
         return txs;
     }
 
     // -------------------------------------------------------------- validate
 
     private async validatePoint(net: NetState, method: string, result: unknown,
-        height: number, hash: string, v: NormalizedCall): Promise<'ok' | 'bad' | 'inconclusive'> {
+        height: number, hash: string, v: NormalizedCall, gen: number): Promise<'ok' | 'bad' | 'inconclusive'> {
         if (DURABLE_STATE.has(method)) {
             // state results: only shape check — a wrong value can't be proven
             return typeof result === 'string' && result.startsWith('0x') ? 'ok' : 'bad';
@@ -1043,7 +1200,11 @@ export class ProxyService {
             if (wantFull) {
                 if (!txs.every(t => t && typeof t === 'object' && typeof (t as Record<string, unknown>).hash === 'string')) return 'bad';
             } else if (!txs.every(t => typeof t === 'string')) return 'bad';
-            await this.db.headerPut(this.pointNs(net), { height, hash, parentHash: ref.parentHash }).catch(() => undefined);
+            if (net.metaOk && net.generation === gen) {
+                // publish the proven header under the generation the REQUEST
+                // was sampled in — never a newer post-reorg epoch
+                await this.db.headerPut(this.pointNs(net), { height, hash, parentHash: ref.parentHash }).catch(() => undefined);
+            }
             return 'ok';
         }
         if (method === 'eth_getBlockReceipts') {
@@ -1065,13 +1226,15 @@ export class ProxyService {
 
     // ------------------------------------------------------------ upstream io
 
-    private async sendTo(net: NetState, up: Upstream, calls: RpcCall[]): Promise<RpcReply[]> {
+    private async sendTo(net: NetState, up: Upstream, calls: RpcCall[], opts?: { allowReplay?: boolean }): Promise<RpcReply[]> {
         const start = Date.now();
-        const res = await up.send(calls);
+        const res = await up.send(calls, opts);
         const secs = (Date.now() - start) / 1000;
+        const src = up.role === 'archive' ? 'fallback' : 'primary'; // v1 source vocabulary
         for (let i = 0; i < calls.length; i++) {
             const ok = !isRpcError(res.replies[i]);
             this.metrics.upstreamElement?.(net.cfg.name, metricMethod(calls[i].method), up.role, ok ? 'ok' : 'error');
+            this.metrics.latency?.(net.cfg.name, metricMethod(calls[i].method), src, secs);
             // retention evidence comes only from primary errors — archive
             // failures must never move the primary's watermarks
             if (!ok && up.role === 'primary') {
@@ -1093,9 +1256,13 @@ export class ProxyService {
         const mkRoute = (role: LogRole): LogRoute => ({
             role,
             send: async (calls: RpcCall[]) => {
+                const start = Date.now();
                 const res = await roleUp(role).send(calls);
+                const secs = (Date.now() - start) / 1000;
+                const src = role === 'archive' ? 'fallback' : 'primary';
                 res.replies.forEach((r, i) => {
                     this.metrics.upstreamElement?.(net.cfg.name, metricMethod(calls[i].method), role, isRpcError(r) ? 'error' : 'ok');
+                    this.metrics.latency?.(net.cfg.name, metricMethod(calls[i].method), src, secs);
                     if (isRpcError(r) && role === 'primary') {
                         const cls = classifyReply(r);
                         if (cls) net.wms?.noteError('logs', cls, callHeightHint(calls[i]));
@@ -1114,15 +1281,16 @@ export class ProxyService {
             resolveTag: (tag: string) => this.resolveTag(net, tag),
             primaryFloor: () => net.wms?.primaryLogsFloor() ?? Infinity,
             volatileSource: () => (net.archive ? 'archive' : 'primary'),
-            route: (lo, hi, exclude) => {
-                const eligible: LogRole = net.wms?.routeLogs(lo, hi) === 'primary' ? 'primary' : 'archive';
-                if (!exclude || exclude !== eligible) return mkRoute(eligible);
-                // excluded the eligible source -> offer the alternate, if it is
-                // actually eligible for the WHOLE range
-                const alt: LogRole = eligible === 'primary' ? 'archive' : 'primary';
-                if (alt === 'primary' && lo < (net.wms?.primaryLogsFloor() ?? Infinity)) return null;
-                if (alt === 'primary' && !net.primary) return null;
-                return mkRoute(alt);
+            route: (_lo, _hi, exclude) => {
+                // Strict delivery contract: a non-authority upstream can never
+                // serve client log reads — watermark/canary samples cannot
+                // prove an unsampled range complete, so 'primary' is never an
+                // eligible fill role in dual mode (in the sole-provider case
+                // 'archive' maps onto the sole upstream, which IS the
+                // authority). primaryLogsFloor stays diagnostic only.
+                if (exclude !== 'archive') return mkRoute('archive');
+                // excluded the authority -> no eligible alternate remains
+                return null;
             },
             routeVolatile: (_lo, _hi, exclude) => {
                 const pref: LogRole = net.archive ? 'archive' : 'primary';

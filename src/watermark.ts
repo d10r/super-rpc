@@ -187,6 +187,9 @@ export class Watermarks {
     noteFailedSpan(cap: Capability, lo: number, hi: number): void {
         const c = this.caps[cap];
         c.badSpans.push({ lo, hi });
+        // bound the list: spans are routing hints, not a ledger — the oldest
+        // are the least likely to still describe the provider
+        if (c.badSpans.length > 256) c.badSpans.splice(0, c.badSpans.length - 256);
         if (c.earliest !== undefined && lo <= c.earliest && hi >= c.earliest) {
             c.earliest = undefined;
             c.status = 'non_monotonic';

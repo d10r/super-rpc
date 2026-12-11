@@ -110,16 +110,28 @@ function envInt(name: string): number | undefined {
     return n;
 }
 
+function optStr(value: unknown, where: string): string | undefined {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'string' || value.length === 0) {
+        throw new Error(`${where} must be a non-empty string`);
+    }
+    return value;
+}
+
 function optUrl(value: unknown, where: string): string | undefined {
     if (value === undefined || value === null) return undefined;
     if (typeof value !== 'string' || value.length === 0) {
         throw new Error(`${where} must be a non-empty string URL`);
     }
+    let u: URL;
     try {
         // Validate shape only; never echo the value (it may embed credentials).
-        new URL(value);
+        u = new URL(value);
     } catch {
         throw new Error(`${where} must be a valid URL`);
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        throw new Error(`${where} must be an http(s) URL`);
     }
     return value;
 }
@@ -196,8 +208,8 @@ export function normalizeConfig(raw: unknown, logger?: Logger): Config {
 
     const server: ServerConfig = {
         port: intField(s.port, 4_500, 0, 'server.port'),
-        dbPath: typeof s.dbPath === 'string' && s.dbPath.length > 0 ? s.dbPath : './data/cache.db',
-        logLevel: typeof s.logLevel === 'string' ? s.logLevel : 'info',
+        dbPath: optStr(s.dbPath, 'server.dbPath') ?? './data/cache.db',
+        logLevel: optStr(s.logLevel, 'server.logLevel') ?? 'info',
         metricsPort: envInt('METRICS_PORT') ?? intField(s.metricsPort, DEFAULT_METRICS_PORT, 0, 'server.metricsPort'),
         dbMaxBytes: envInt('MAX_CACHE_BYTES') ?? intField(s.dbMaxBytes, DEFAULT_DB_MAX_BYTES, 0, 'server.dbMaxBytes'),
         bodyLimit: intField(s.bodyLimit, DEFAULT_BODY_LIMIT, 1, 'server.bodyLimit'),

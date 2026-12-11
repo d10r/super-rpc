@@ -28,6 +28,7 @@ import {
     ParsedFilter,
     Rectangle,
     SourceLimits,
+    TopicAlt,
     WILDCARD,
 } from './types';
 import {
@@ -92,6 +93,17 @@ const DEFAULT_LIMITS: SourceLimits = {
 const MAX_SPLIT_DEPTH = 24;
 const MAX_FLIGHT_ELEMENTS = 1024;
 
+/**
+ * Upper bound on requested coverage cells (addresses x topic0 set). Larger
+ * valid filters bypass the coverage engine entirely: exact authoritative
+ * passthrough, bounded by the upstream. Sized so Graph Node manifests with
+ * ~2,000 contract addresses stay inside the engine.
+ */
+const MAX_REQUEST_CELLS = 4096;
+
+/** Bounded concurrency for per-bucket planning (logsRead is real I/O). */
+const BUCKET_WINDOW = 64;
+
 /** Transient kinds get one same-source retry before the alternate route. */
 const TRANSIENT: Record<string, true> = {
     rate_limited: true, timeout: true, transport: true,
@@ -110,6 +122,9 @@ interface FetchTask {
     depth: number;
     /** Above-F fetch: single authority, no durable commit. */
     volatile?: boolean;
+    /** Volatile fills only: full positional topic predicate (normalized) to
+     *  forward upstream; slot 0 still reflects this task's topic0s subset. */
+    topics?: TopicAlt[];
     /** blockHash-pinned fetch: upstream filter derived from addresses/topic0s. */
     expectHash?: string;
     expectHeight?: number;
@@ -134,6 +149,12 @@ interface Flight {
     id: number;
     bucket: number;
     promise: Promise<FlightResult>;
+}
+
+/** One bucket's plan outcome: own fill flight plus flights it must await. */
+interface BucketPlan {
+    flight?: Flight;
+    deps: Flight[];
 }
 
 /** Per-(ns,bucket) singleflight coordinator. */
@@ -247,7 +268,7 @@ export class LogsService implements LogsHandler {
         if (pf.kind === 'blockHash') {
             return this.executeHash(call, pf, ctx);
         }
-        return this.executeNumeric(pf, ctx);
+        return this.executeNumeric(pf, ctx, call);
     }
 
     private limitsFor(network: string, role: LogRole): SourceLimits {
@@ -321,7 +342,7 @@ export class LogsService implements LogsHandler {
             f[field] = '0x' + r.height.toString(16);
         }
         const pf = parseFilter(f);
-        return this.executeNumeric(pf, ctx, pinned);
+        return this.executeNumeric(pf, ctx, call, pinned);
     }
 
     // ---- blockHash selector ----
@@ -334,6 +355,10 @@ export class LogsService implements LogsHandler {
         }
         const height = res.height;
         const cells = this.requestCells(pf);
+        if (cells.length > MAX_REQUEST_CELLS) {
+            // Valid but too large to materialize safely: exact passthrough.
+            return this.forwardVerbatim(call, ctx);
+        }
         // Same fence as the numeric path: a rolled ns()/generation mid-flight
         // means staged rows belong to a revoked view — retry once, then fail.
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -357,6 +382,9 @@ export class LogsService implements LogsHandler {
                     const limits = this.limitsFor(ctx.network.name, route.role);
                     for (const chunk of chunkRectangle(rect, limits)) {
                         tasks.push(this.hashTask(chunk, pf, height, route.role));
+                        if (tasks.length > MAX_FLIGHT_ELEMENTS) {
+                            return rpcError(ERR.INTERNAL, 'log fetch exceeded element budget');
+                        }
                     }
                 }
                 const result = await this.runTasks(ctx, state, tasks);
@@ -423,8 +451,16 @@ export class LogsService implements LogsHandler {
     private async executeNumeric(
         pf: ParsedFilter,
         ctx: LogsContext,
+        call: RpcCall,
         pinned?: { height: number; hash: string }[],
     ): Promise<RpcReply> {
+        const set = filterCellSet(pf);
+        if (set.addresses.length * set.topic0s.length > MAX_REQUEST_CELLS) {
+            // Valid but too large to materialize safely: exact authoritative
+            // passthrough bounded by the upstream; never cached or partially
+            // filled.
+            return this.forwardVerbatim(call, ctx);
+        }
         // If the generation flips mid-request the data we staged belongs to a
         // fenced view: discard and retry once against the fresh snapshot.
         for (let g = 0; g < 2; g++) {
@@ -451,7 +487,7 @@ export class LogsService implements LogsHandler {
             tasks.push(this.fillFinalized(cells, lo0, finHi, state));
         }
         if (hi0 > state.F) {
-            tasks.push(this.fillVolatile(Math.max(lo0, state.F + 1), hi0, state));
+            tasks.push(this.fillVolatile(Math.max(lo0, state.F + 1), hi0, pf, state));
         }
         await Promise.all(tasks);
 
@@ -487,9 +523,13 @@ export class LogsService implements LogsHandler {
         const k1 = bucketOf(hi, state.width);
         let lastError: RpcErrorShape | undefined;
         for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
-            const perBucket = await Promise.all(
-                rangeInclusive(k0, k1).map(k => this.planBucket(k, cells, state)),
-            );
+            const perBucket: BucketPlan[] = [];
+            for (let w = k0; w <= k1; w += BUCKET_WINDOW) {
+                perBucket.push(...await Promise.all(
+                    rangeInclusive(w, Math.min(k1, w + BUCKET_WINDOW - 1))
+                        .map(k => this.planBucket(k, cells, state)),
+                ));
+            }
             const waits = new Set<Promise<FlightResult>>();
             let pending = false;
             for (const bp of perBucket) {
@@ -520,7 +560,7 @@ export class LogsService implements LogsHandler {
         k: number,
         cells: Cell[],
         state: RequestState,
-    ): Promise<{ flight?: Flight; deps: Flight[] }> {
+    ): Promise<BucketPlan> {
         const ctx = state.ctx;
         const domain = clipInterval(bucketRange(k, state.width), state.genesis, state.F);
         if (!domain) return { deps: [] };
@@ -715,6 +755,22 @@ export class LogsService implements LogsHandler {
     /** Upstream filter for a task: blockHash form stays hash-pinned. */
     private taskFilter(t: FetchTask): Record<string, unknown> {
         const f = rectangleToFilter(t);
+        if (t.topics !== undefined) {
+            // Volatile fills forward the full positional topic predicate; slot 0
+            // still reflects this task's (possibly chunked) topic0 subset.
+            if (t.topics.length === 0) {
+                delete f.topics;
+            } else {
+                f.topics = t.topics.map((slot, i) => {
+                    if (i === 0) {
+                        if (t.topic0s[0] === WILDCARD) return null;
+                        return t.topic0s.length === 1 ? t.topic0s[0] : t.topic0s;
+                    }
+                    if (slot === null) return null;
+                    return slot.length === 1 ? slot[0] : slot;
+                });
+            }
+        }
         if (t.expectHash !== undefined) {
             delete f.fromBlock;
             delete f.toBlock;
@@ -778,9 +834,9 @@ export class LogsService implements LogsHandler {
             // Irreducible or persistent failure: one attempt on the other
             // complete route before propagating the provider error.
             if (!task.exclude && task.depth + 1 < MAX_SPLIT_DEPTH) {
-                const probe: FetchTask = { ...task, depth: task.depth + 1, exclude: task.role };
+                const probe: FetchTask = { ...task, depth: task.depth + 1, exclude: route.role };
                 const other = this.routeFor(ctx, probe.lo, probe.hi, probe.volatile, probe.exclude);
-                if (other && other.role !== task.role) {
+                if (other && other.role !== route.role) {
                     probe.role = other.role;
                     queue.push(probe);
                     return;
@@ -817,9 +873,10 @@ export class LogsService implements LogsHandler {
                 if (canon !== undefined && canon.toLowerCase() !== row.blockHash) {
                     throw new LogDataError('log blockHash conflicts with canonical pointer');
                 }
-                if (canon === undefined && route.role === 'primary') {
+                if (canon === undefined && route.role === 'primary' && !task.volatile) {
                     // No canonical reference to bless primary-sourced rows
                     // against: fail closed, the fallback source can still prove.
+                    // Volatile heights legitimately have no pointer on any role.
                     throw new LogDataError('no canonical pointer for primary log data');
                 }
             }
@@ -832,9 +889,9 @@ export class LogsService implements LogsHandler {
             // Invalid upstream data for this child: try the other complete
             // source once before failing the region.
             if (!task.exclude && task.depth + 1 < MAX_SPLIT_DEPTH) {
-                const probe: FetchTask = { ...task, depth: task.depth + 1, exclude: task.role };
+                const probe: FetchTask = { ...task, depth: task.depth + 1, exclude: route.role };
                 const other = this.routeFor(ctx, probe.lo, probe.hi, probe.volatile, probe.exclude);
-                if (other && other.role !== task.role) {
+                if (other && other.role !== route.role) {
                     probe.role = other.role;
                     queue.push(probe);
                     return;
@@ -844,7 +901,12 @@ export class LogsService implements LogsHandler {
             return;
         }
         result.rows.push(...rows);
-        if (task.cells.length === 0) return; // volatile: never durable
+        // Durable writes are an archive-authority claim: a dual-mode primary
+        // fill can omit or fabricate log content and watermark samples cannot
+        // prove this query's completeness, so primary rows are served for this
+        // response only (after the canonical-pointer check above) and never
+        // committed — neither coverage nor rows.
+        if (task.cells.length === 0 || route.role !== 'archive') return;
         if (this.stale(state)) return; // revoked epoch: old-ns commit is useless
         const coverage: Coverage[] = task.cells.map(c => ({
             address: c.address,
@@ -920,20 +982,33 @@ export class LogsService implements LogsHandler {
      * Volatile tail: single authoritative provider, terminal-height
      * verification when the fetch needs more than one element, never durable.
      */
-    private async fillVolatile(lo: number, hi: number, state: RequestState): Promise<void> {
+    private async fillVolatile(lo: number, hi: number, pf: ParsedFilter, state: RequestState): Promise<void> {
         const ctx = state.ctx;
         const limits = this.limitsFor(ctx.network.name, ctx.volatileSource());
+        // Volatile fills never commit coverage, so they may forward the FULL
+        // original predicate (address set + all positional topics) — exact,
+        // and bounded by the upstream rather than by local materialization.
+        const addresses = pf.addresses.length > 0 ? pf.addresses : [WILDCARD];
+        const slot0 = pf.topics[0];
+        const topic0s = slot0 === null || slot0 === undefined ? [WILDCARD] : slot0;
         const base: FetchTask[] = chunkRectangle(
             {
                 bucket: bucketOf(lo, state.width),
                 lo,
                 hi,
-                addresses: [WILDCARD],
-                topic0s: [WILDCARD],
+                addresses,
+                topic0s,
                 cells: [],
             },
             limits,
-        ).map(r => ({ ...r, cells: [], depth: 0, volatile: true, role: ctx.volatileSource() }));
+        ).map(r => ({
+            ...r,
+            cells: [],
+            depth: 0,
+            volatile: true,
+            role: ctx.volatileSource(),
+            topics: pf.topics.length > 0 ? pf.topics : undefined,
+        }));
 
         for (let attempt = 0; attempt < 2; attempt++) {
             const before = await this.canonicalAt(state, hi);

@@ -45,13 +45,16 @@ interface PostFail {
 
 const MALFORMED: ClassifiedError = { kind: 'malformed', fallback: true, splittable: false, terminal: false };
 const TRANSPORT: ClassifiedError = { kind: 'transport', fallback: true, splittable: false, terminal: false };
+const TIMEOUT: ClassifiedError = { kind: 'timeout', fallback: true, splittable: false, terminal: false };
 
 // One configured provider endpoint. Never logs its URL — only `label`.
 //
-// Retry safety: the only automatic retry here is array -> singles when the
-// server clearly did not process the envelope (non-array reply / batch cap).
-// Nothing else is replayed, so callers may send mutations through send(); the
-// router is responsible for choosing read-only fallback for idempotent calls.
+// Retry safety: the only automatic replay here is array -> singles when the
+// server clearly did not process the envelope (non-array reply / batch cap /
+// oversized envelope body). Callers that cannot prove every element
+// idempotent must either send it alone (a single-element send is never
+// resent) or pass allowReplay: false, which skips batching entirely and posts
+// each element once. Nothing else is replayed.
 export class Upstream {
     readonly role: UpstreamRole;
     readonly label: string;
@@ -120,7 +123,7 @@ export class Upstream {
         return res.replies;
     };
 
-    async send(calls: RpcCall[], opts?: { timeoutMs?: number; maxBatch?: number }): Promise<UpstreamResult> {
+    async send(calls: RpcCall[], opts?: { timeoutMs?: number; maxBatch?: number; allowReplay?: boolean }): Promise<UpstreamResult> {
         if (calls.length === 0) return { replies: [] };
         const replies: RpcReply[] = new Array(calls.length);
 
@@ -130,6 +133,11 @@ export class Upstream {
             return { replies, envelopeError: cls };
         }
 
+        // timeoutMs is a shared deadline across the whole send: chunk fan-out
+        // and any batch->singles decomposition draw down the same budget, so
+        // a large send cannot stretch to elements x timeout.
+        const deadline = Date.now() + Math.max(1, opts?.timeoutMs ?? this.timeoutMs);
+        const allowReplay = opts?.allowReplay !== false;
         const maxBatch = Math.max(1, opts?.maxBatch ?? this.maxBatch);
         const chunks: Array<{ start: number; calls: RpcCall[] }> = [];
         for (let i = 0; i < calls.length; i += maxBatch) {
@@ -141,7 +149,7 @@ export class Upstream {
         for (let i = 0; i < chunks.length; i += CHUNK_CONCURRENCY) {
             const group = chunks.slice(i, i + CHUNK_CONCURRENCY);
             const results = await Promise.all(group.map(c =>
-                this.sendChunk(c.calls, opts?.timeoutMs).then(r => ({ c, r }))));
+                this.sendChunk(c.calls, deadline, allowReplay).then(r => ({ c, r }))));
             for (const { c, r } of results) {
                 for (let j = 0; j < c.calls.length; j++) replies[c.start + j] = r.replies[j];
                 if (r.envelopeError) anyEnvelopeError = r.envelopeError;
@@ -151,9 +159,9 @@ export class Upstream {
         return { replies, envelopeError: allFailed ? anyEnvelopeError : undefined };
     }
 
-    private async sendChunk(calls: RpcCall[], timeoutMs?: number): Promise<UpstreamResult> {
-        if (calls.length > 1 && this.supportsBatch !== false) {
-            const res = await this.post(calls, timeoutMs);
+    private async sendChunk(calls: RpcCall[], deadline: number, allowReplay: boolean): Promise<UpstreamResult> {
+        if (calls.length > 1 && this.supportsBatch !== false && allowReplay) {
+            const res = await this.post(calls, deadline);
             if (res.ok && Array.isArray(res.json)) {
                 return { replies: mapBatch(calls, res.ids, res.json), statusCode: res.statusCode };
             }
@@ -161,7 +169,8 @@ export class Upstream {
                 // HTTP 200 but not an array: server did not process the batch.
                 this.supportsBatch = false;
                 this.logger.warn(`[${this.label}] batch envelope rejected, retrying as singles`);
-            } else if (res.envelopeError?.kind === 'limit_batch') {
+            } else if (res.envelopeError?.kind === 'limit_batch' || res.envelopeError?.kind === 'limit_results') {
+                // 413 / oversized envelope body: resend as smaller envelopes.
                 this.maxBatch = Math.max(1, Math.floor(this.maxBatch / 2));
             } else {
                 const env = res.envelopeError ?? TRANSPORT;
@@ -169,21 +178,28 @@ export class Upstream {
             }
             // fall through and send elements individually
         }
+        // One-shot singles: each element is posted at most once, so this path
+        // is replay-safe (it is the only path used when allowReplay is off).
         const replies: RpcReply[] = [];
         let envErr: ClassifiedError | undefined;
+        let allFailed = true;
         for (let i = 0; i < calls.length; i++) {
-            const res = await this.post([calls[i]], timeoutMs);
+            const res = await this.post([calls[i]], deadline);
             if (res.ok) {
+                allFailed = false;
                 replies.push(pickReply(res.json, res.ids[0]));
             } else {
                 envErr = res.envelopeError;
                 replies.push(synthError(res.envelopeError ?? TRANSPORT));
             }
         }
-        return { replies, envelopeError: envErr };
+        // envelopeError only when EVERY element failed at envelope level —
+        // partial failure must not make callers (sendRpc/logs routes) discard
+        // or replay the successful siblings' replies.
+        return { replies, envelopeError: allFailed ? envErr : undefined };
     }
 
-    private async post(calls: RpcCall[], timeoutMs?: number): Promise<PostOk | PostFail> {
+    private async post(calls: RpcCall[], deadline: number): Promise<PostOk | PostFail> {
         const ids: number[] = [];
         const wire = calls.map(c => {
             const id = this.nextId++;
@@ -191,7 +207,10 @@ export class Upstream {
             return { jsonrpc: '2.0', id, method: c.method, params: c.params ?? [] };
         });
         const body = JSON.stringify(wire.length === 1 ? wire[0] : wire);
-        const timeout = timeoutMs ?? this.timeoutMs;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+            return { ok: false, envelopeError: TIMEOUT };
+        }
 
         let statusCode = 0;
         let text: string;
@@ -201,7 +220,7 @@ export class Upstream {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body,
-                signal: AbortSignal.timeout(timeout),
+                signal: AbortSignal.timeout(remaining),
             });
             statusCode = res.statusCode;
             // Buffer raw bytes; decode UTF-8 only after the stream completes so

@@ -1,4 +1,4 @@
-import { RpcSend, isRpcError } from './rpc';
+import { RpcSend, classifyRpcError, isRpcError } from './rpc';
 import { parseQuantityToNumber } from './normalize';
 import { Logger } from './logger';
 
@@ -35,6 +35,10 @@ export interface FinalityDeps {
     genesis: number;
     depthOverride?: number;      // NetworkConfig.finalityBlocks
     initialGeneration: number;
+    // snapshot expiry: a snapshot whose authority check is older than this is
+    // no longer a basis for durable reads (docs/ARCHITECTURE.md §3.2: "expire
+    // stale snapshots"). Default 5 minutes.
+    maxSnapshotAgeMs?: number;
     // called when a conflicting checkpoint/ancestry is detected; must bump
     // persisted generation before the tracker adopts the new snapshot
     onConflict: (reason: string) => number;
@@ -71,6 +75,7 @@ export class FinalityTracker {
     private generation: number;
     private readonly deps: FinalityDeps;
     readonly depth: number;
+    private readonly maxAgeMs: number;
     // persisted checkpoint held back until the authority revalidates it
     private pendingRestore?: { F: number; hash: string; mode: FinalityMode };
 
@@ -78,6 +83,7 @@ export class FinalityTracker {
         this.deps = deps;
         this.generation = deps.initialGeneration;
         this.depth = deps.depthOverride ?? DEPTH_BY_CHAIN[deps.chainId] ?? DEFAULT_DEPTH;
+        this.maxAgeMs = deps.maxSnapshotAgeMs ?? 5 * 60_000;
         if (restored && restored.F >= deps.genesis) {
             // NOT exposed via snapshot(): nothing durable may be served from a
             // persisted checkpoint until the authority confirms it.
@@ -86,6 +92,9 @@ export class FinalityTracker {
     }
 
     get snapshot(): FinalitySnapshot | undefined {
+        // a snapshot the authority has not re-verified within maxAge is not a
+        // basis for durable reads — treat it as absent, never as current
+        if (this.snap && Date.now() - this.snap.checkedAt > this.maxAgeMs) return undefined;
         return this.snap;
     }
 
@@ -117,8 +126,14 @@ export class FinalityTracker {
             }
         }
 
-        const candidate = await this.fetchFinalized().catch(() => undefined);
-        if (candidate === undefined) {
+        const candidate = await this.fetchFinalized();
+        if (candidate === 'unavailable') {
+            // transport/inconsistent evidence carries no information: keep the
+            // last verified snapshot — and do NOT promote a guessed
+            // head-minus-depth checkpoint in place of a supported tag
+            return this.snap;
+        }
+        if (candidate === 'unsupported') {
             const depth = await this.fetchByDepth().catch(() => undefined);
             if (depth === undefined) return this.snap; // unavailable: keep, don't advance
             return this.adopt('depth', depth);
@@ -126,13 +141,31 @@ export class FinalityTracker {
         return this.adopt('finalized', candidate);
     }
 
-    private async fetchFinalized(): Promise<ParsedBlockRef | undefined> {
-        const [reply] = await this.deps.sendAuth([
-            { method: 'eth_getBlockByNumber', params: ['finalized', false] },
-        ]);
-        if (isRpcError(reply) || reply.result === null) return undefined;
+    // 'finalized' tag probe. Returns the tag-resolved ref only after the same
+    // authority proves the claimed height resolves numerically to the same
+    // hash — a tag answer that disagrees with the provider's own canonical
+    // numeric view is not adoptable.
+    private async fetchFinalized(): Promise<ParsedBlockRef | 'unsupported' | 'unavailable'> {
+        let reply;
+        try {
+            [reply] = await this.deps.sendAuth([
+                { method: 'eth_getBlockByNumber', params: ['finalized', false] },
+            ]);
+        } catch {
+            return 'unavailable';
+        }
+        if (isRpcError(reply)) {
+            const cls = classifyRpcError(reply.error);
+            return (cls.kind === 'unsupported_method' || cls.kind === 'unsupported_selector'
+                || cls.kind === 'invalid_request') ? 'unsupported' : 'unavailable';
+        }
+        if (reply.result === null) return 'unsupported'; // no finality notion
         const ref = parseBlockRef(reply.result);
-        if (ref === undefined || ref.height < this.deps.genesis) return undefined;
+        if (ref === undefined || ref.height < this.deps.genesis) return 'unavailable';
+        // same-height numeric cross-check: the tag's block must be canonical
+        // at the height it claims, not merely well-formed
+        const check = await this.verifyAncestor(ref.height, ref.hash);
+        if (check !== 'match') return 'unavailable';
         return ref;
     }
 
@@ -195,9 +228,10 @@ export class FinalityTracker {
         }
         if (isRpcError(reply)) return 'unavailable';
         const ref = parseBlockRef(reply.result);
-        // null/malformed/wrong-height for an expected canonical block is real
-        // conflict evidence, not an availability blip
-        if (ref === undefined || ref.height !== height) return 'conflict';
+        // only a well-formed block at the exact height with a DIFFERENT hash is
+        // reorg evidence; null/malformed/wrong-height means the authority's
+        // view is incomplete or broken — carry no information, never fence
+        if (ref === undefined || ref.height !== height) return 'unavailable';
         return ref.hash === hash ? 'match' : 'conflict';
     }
 }

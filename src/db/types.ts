@@ -51,6 +51,8 @@ export interface CacheDbOptions {
     lowWatermarkRatio?: number;
     /** Min age of last_use before a read re-touches it (write coalescing). Default 60000. */
     touchIntervalMs?: number;
+    /** Override the derived page cap (disk-full fault injection for tests). */
+    maxPageCount?: number;
 }
 
 export interface CacheDbStats {
@@ -79,6 +81,8 @@ export interface CacheDbStats {
         runs: number;
         lastAt: number | null;
     };
+    /** SQLITE_FULL observations on write ops and remediation retries. */
+    diskFull: { events: number; retries: number; lastAt: number | null };
     /** In-flight IPC jobs (parent side). */
     pendingJobs: number;
     namespaces: Record<

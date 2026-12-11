@@ -1,8 +1,27 @@
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 
+// Client method names are attacker-controlled; bound the label set so a flood
+// of unknown methods cannot explode metric cardinality. Mirrors the v1
+// KNOWN_METHODS list plus the v2 selector-bearing methods.
+const METRIC_METHODS = new Set([
+    'eth_call', 'eth_getCode', 'eth_getStorageAt', 'eth_getBalance',
+    'eth_getBlockByNumber', 'eth_getBlockByHash', 'eth_getBlockReceipts',
+    'eth_getTransactionReceipt', 'eth_getTransactionByHash',
+    'eth_estimateGas', 'eth_getTransactionCount',
+    'eth_getBlockTransactionCountByNumber', 'eth_getBlockTransactionCountByHash',
+    'eth_getLogs', 'eth_blockNumber', 'eth_chainId', 'net_version',
+    'eth_gasPrice', 'eth_sendRawTransaction', 'web3_clientVersion',
+]);
+
+/** Bounded method label for metric series; unknown methods collapse to 'other'. */
+export function metricMethod(method: string): string {
+    return METRIC_METHODS.has(method) ? method : 'other';
+}
+
 /** Fields Storage's CacheDb.stats() may report; all optional on our side. */
 export interface DbStatsSnapshot {
     fileBytes?: number;
+
     walBytes?: number;
     shmBytes?: number;
     totalFileBytes?: number;
@@ -22,6 +41,7 @@ export interface DbStatsSnapshot {
         runs?: number;
         lastAt?: number | null;
     };
+    diskFull?: { events?: number; retries?: number; lastAt?: number | null };
     pendingJobs?: number;
     namespaces?: Record<string, { buckets?: number; logs?: number; pointRows?: number; headers?: number; bytes?: number }>;
     worker?: { uptimeMs?: number };
@@ -69,6 +89,7 @@ export class Metrics {
     private readonly dbTableRows: Gauge<string>;
     private readonly dbPendingJobs: Gauge<string>;
     private readonly dbEvicted: Gauge<string>;
+    private readonly dbDiskFull: Gauge<string>;
 
     constructor() {
         this.registry = new Registry();
@@ -246,6 +267,12 @@ export class Metrics {
             labelNames: ['kind'],
             registers: [this.registry],
         });
+        this.dbDiskFull = new Gauge({
+            name: 'rpc_db_disk_full_total',
+            help: 'Cumulative SQLITE_FULL events and remediation retries (events|retries)',
+            labelNames: ['kind'],
+            registers: [this.registry],
+        });
     }
 
     // --- legacy-style helpers ---
@@ -349,6 +376,10 @@ export class Metrics {
             if (e.logRows !== undefined) this.dbEvicted.set({ kind: 'log_rows' }, e.logRows);
             if (e.bytes !== undefined) this.dbEvicted.set({ kind: 'bytes' }, e.bytes);
             if (e.runs !== undefined) this.dbEvicted.set({ kind: 'runs' }, e.runs);
+        }
+        if (s.diskFull) {
+            if (s.diskFull.events !== undefined) this.dbDiskFull.set({ kind: 'events' }, s.diskFull.events);
+            if (s.diskFull.retries !== undefined) this.dbDiskFull.set({ kind: 'retries' }, s.diskFull.retries);
         }
     }
 

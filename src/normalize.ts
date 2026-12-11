@@ -106,7 +106,10 @@ export function parseBlockSelector(v: unknown, hashCapable?: boolean): ParsedSel
         if (hasNum) {
             const n = parseQuantityToNumber(o.blockNumber);
             if (n === undefined) return undefined;
-            return { sel: { kind: 'height', height: n } };
+            // EIP-1898 number objects carry no requireCanonical; any extra
+            // field is unmodeled -> forward verbatim, never cache.
+            const bypass = Object.keys(o).some(k => k !== 'blockNumber');
+            return { sel: { kind: 'height', height: n }, bypass: bypass || undefined };
         }
         if (typeof o.blockHash !== 'string' || !isHash32(o.blockHash)) return undefined;
         if (hasOwn(o, 'requireCanonical') && typeof o.requireCanonical !== 'boolean') return undefined;
@@ -181,15 +184,22 @@ function normalizeCallObject(tx: Record<string, unknown>): NormalizedTx {
             continue;
         }
         if (CALL_ADDRESS_FIELDS.has(k)) {
-            out[k] = typeof v === 'string' ? lowerHex(v) : v;
+            // malformed shapes are forwarded verbatim (never rewritten —
+            // lowercasing a non-hex string would ALTER the call), and the
+            // envelope is marked unkeyable so nothing is cached.
+            if (v === null) out[k] = v;
+            else if (isHex(v)) out[k] = lowerHex(v);
+            else { out[k] = v; bypass = true; }
         } else if (CALL_QUANTITY_FIELDS.has(k)) {
             const q = normalizeQuantity(v);
             out[k] = q !== undefined ? q : v;
             if (q === undefined) bypass = true;
         } else if (CALL_BYTES_FIELDS.has(k)) {
-            out[k] = typeof v === 'string' ? lowerHex(v) : v;
+            if (isHex(v)) out[k] = lowerHex(v);
+            else { out[k] = v; bypass = true; }
         } else if (k === 'accessList') {
-            out[k] = normalizeValue(v);
+            if (Array.isArray(v)) out[k] = normalizeValue(v);
+            else { out[k] = v; bypass = true; }
         }
     }
     if (hasOwn(out, 'data') && hasOwn(out, 'input')) {
@@ -209,7 +219,9 @@ function normalizeCallObject(tx: Record<string, unknown>): NormalizedTx {
 
 // Methods carrying a block selector, and how many params they may take.
 // hashBare: a bare 32-byte hex selector is a hash (BlockNumberOrHash).
-const SELECTOR_METHODS: Record<string, { index: number; maxParams: number; hashBare?: boolean }> = {
+// hashOnly: the method's selector parameter is a 32-byte hash per spec —
+// numeric/tag spellings are invalid params, NOT heights to be resolved.
+const SELECTOR_METHODS: Record<string, { index: number; maxParams: number; hashBare?: boolean; hashOnly?: boolean }> = {
     eth_call: { index: 1, maxParams: 3 },
     eth_estimateGas: { index: 1, maxParams: 3 },
     eth_getCode: { index: 1, maxParams: 2 },
@@ -217,10 +229,10 @@ const SELECTOR_METHODS: Record<string, { index: number; maxParams: number; hashB
     eth_getBalance: { index: 1, maxParams: 2 },
     eth_getTransactionCount: { index: 1, maxParams: 2 },
     eth_getBlockByNumber: { index: 0, maxParams: 2 },
-    eth_getBlockByHash: { index: 0, maxParams: 2, hashBare: true },
+    eth_getBlockByHash: { index: 0, maxParams: 2, hashBare: true, hashOnly: true },
     eth_getBlockReceipts: { index: 0, maxParams: 1, hashBare: true },
     eth_getBlockTransactionCountByNumber: { index: 0, maxParams: 1 },
-    eth_getBlockTransactionCountByHash: { index: 0, maxParams: 1, hashBare: true },
+    eth_getBlockTransactionCountByHash: { index: 0, maxParams: 1, hashBare: true, hashOnly: true },
 };
 
 export function normalizeCall(method: string, params: unknown[] | undefined): NormalizeResult {
@@ -252,6 +264,9 @@ export function normalizeCall(method: string, params: unknown[] | undefined): No
     const parsed = parseBlockSelector(p[spec.index], spec.hashBare);
     if (parsed === undefined) return { ok: false };
     const selector = parsed.sel;
+    // hash-only methods take a 32-byte hash, nothing else — a numeric or tag
+    // spelling is a client error, never a height to resolve and cache under.
+    if (spec.hashOnly && selector.kind !== 'hash') return { ok: false };
 
     let bypass = parsed.bypass === true;
     let bypassReason: string | undefined = parsed.bypass ? 'selector extension fields' : undefined;
@@ -302,16 +317,16 @@ export function normalizeCall(method: string, params: unknown[] | undefined): No
 
 // Rebuild the wire selector for a resolved canonical target. `form` picks the
 // provider's supported spelling when translating to a pinned hash/number.
+// 'number' translation is only sound where the provider's canonical view at
+// that height is already certified — callers must never substitute a bare
+// number on a provider whose hash-at-height was not verified.
 export function selectorWire(sel: BlockSelector, resolved?: { height: number; hash: string }, form?: 'eip1898' | 'number' | 'hash'): unknown {
     if (resolved) {
-        if (sel.kind === 'hash') {
-            const w: Record<string, unknown> = { blockHash: resolved.hash };
-            if (sel.requireCanonical) w.requireCanonical = true;
-            return w;
-        }
-        if (form === 'eip1898') return { blockHash: resolved.hash };
+        if (form === 'number') return '0x' + resolved.height.toString(16);
         if (form === 'hash') return resolved.hash;
-        return '0x' + resolved.height.toString(16);
+        const w: Record<string, unknown> = { blockHash: resolved.hash };
+        if (sel.kind === 'hash' && sel.requireCanonical) w.requireCanonical = true;
+        return w;
     }
     switch (sel.kind) {
         case 'tag': return sel.tag;

@@ -144,7 +144,10 @@ export function parseFilter(filter: unknown): ParsedFilter {
     }
     for (const key of Object.keys(filter)) {
         if (!Object.prototype.hasOwnProperty.call(ALLOWED_FIELDS, key)) {
-            throw new LogFilterError(`unsupported filter field: ${key}`);
+            // Reflect only a redacted field name: the key is caller-supplied
+            // and this message is returned verbatim in the JSON-RPC error.
+            const safe = key.replace(/[^\w.-]/g, '').slice(0, 32);
+            throw new LogFilterError(safe ? `unsupported filter field: ${safe}` : 'unsupported filter field');
         }
     }
     const addresses = parseAddresses(filter.address);
@@ -234,14 +237,19 @@ function requireQuantity(raw: Record<string, unknown>, field: string): number {
  */
 export function validateLogRow(raw: unknown, rect: RectPredicate): LogRow {
     if (!isPlainObject(raw)) throw new LogDataError('log entry is not an object');
-    if (raw.removed === true) throw new LogDataError('log entry marked removed');
+    // Standard mined-log shape: removed is either absent or false; anything
+    // else is not a durable row (pending/removed logs are never served here).
+    if (raw.removed !== undefined && raw.removed !== false) {
+        if (raw.removed === true) throw new LogDataError('log entry marked removed');
+        throw new LogDataError('log has invalid removed flag');
+    }
 
     const height = requireQuantity(raw, 'blockNumber');
     const index = requireQuantity(raw, 'logIndex');
-    if (typeof raw.blockHash !== 'string' || !isHash32(raw.blockHash)) {
+    if (!isHash32(raw.blockHash)) {
         throw new LogDataError('log missing/invalid blockHash');
     }
-    const blockHash = raw.blockHash.toLowerCase();
+    const blockHash = (raw.blockHash as string).toLowerCase();
     if (!isAddress(raw.address)) {
         throw new LogDataError('log missing/invalid address');
     }
@@ -255,15 +263,15 @@ export function validateLogRow(raw: unknown, rect: RectPredicate): LogRow {
         }
         return t.toLowerCase();
     });
-    if (raw.data !== undefined && !isData(raw.data)) {
-        throw new LogDataError('log has invalid data');
+    if (!isData(raw.data)) {
+        throw new LogDataError('log missing/invalid data');
     }
-    if (raw.transactionIndex !== undefined && raw.transactionIndex !== null) {
-        requireQuantity(raw, 'transactionIndex');
+    const data = (raw.data as string).toLowerCase();
+    const transactionIndex = requireQuantity(raw, 'transactionIndex');
+    if (!isHash32(raw.transactionHash)) {
+        throw new LogDataError('log missing/invalid transactionHash');
     }
-    if (raw.transactionHash !== undefined && raw.transactionHash !== null && !isHash32(raw.transactionHash)) {
-        throw new LogDataError('log has invalid transactionHash');
-    }
+    const transactionHash = (raw.transactionHash as string).toLowerCase();
 
     // Exact predicate check: the log must lie inside the queried rectangle.
     if (height < rect.lo || height > rect.hi) {
@@ -278,13 +286,28 @@ export function validateLogRow(raw: unknown, rect: RectPredicate): LogRow {
             throw new LogDataError('log topic0 outside requested set');
         }
     }
+    // Canonical stored/served value: lowercase hex, canonical quantities, the
+    // standard mined fields only. Provider extras and casing variants cannot
+    // create divergent payloads for the same canonical log, so in-memory dedup
+    // and the storage payload compare agree on identity.
+    const value: Record<string, unknown> = {
+        address,
+        topics,
+        data,
+        blockNumber: toQuantity(height),
+        blockHash,
+        transactionHash,
+        transactionIndex: toQuantity(transactionIndex),
+        logIndex: toQuantity(index),
+        removed: false,
+    };
     return {
         height,
         index,
         blockHash,
         address,
         topic0: topics[0] ?? null,
-        value: raw,
+        value,
     };
 }
 

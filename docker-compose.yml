@@ -16,3 +16,7 @@ services:
       - ./config.yaml:/app/config.yaml
       - ./data:/app/data
     restart: always
+
+    # server.shutdownTimeoutMs defaults to 15s; Docker's default 10s grace
+    # would SIGKILL before the drain/close budget elapses.
+    stop_grace_period: "20s"

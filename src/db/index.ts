@@ -99,6 +99,7 @@ export class CacheDb {
     private maxPending: number;
     private writeTimeoutMs: number;
     private closed = false;
+    private workerExited = false;
     private closePromise: Promise<void> | null = null;
     private failAll: (e: Error) => void;
 
@@ -112,11 +113,15 @@ export class CacheDb {
                 lowWatermarkRatio: options.lowWatermarkRatio,
                 maintenanceIntervalMs: options.maintenanceIntervalMs,
                 touchIntervalMs: options.touchIntervalMs,
+                maxPageCount: options.maxPageCount,
             },
         });
 
         const ready = resolvers<void>();
         this.ready = ready.promise;
+        // Callers that never await ready must not trip unhandledRejection when
+        // the worker fails at init; awaiting it still rejects normally.
+        this.ready.catch(() => {});
 
         this.failAll = (e: Error) => {
             for (const [id, job] of this.pending) {
@@ -158,14 +163,17 @@ export class CacheDb {
             this.failAll(new DbError('E_DB', err instanceof Error ? err.message : String(err))),
         );
         this.worker.on('exit', (code) => {
-            if (!this.closed && code !== 0) {
+            this.workerExited = true;
+            if (!this.closed) {
+                // Any exit without close() — even a clean code 0 — strands
+                // pending jobs; reject them rather than hang.
                 this.failAll(new DbError('E_CLOSED', `db worker exited with code ${code}`));
             }
         });
     }
 
     private call(op: string, args: unknown[]): Promise<unknown> {
-        if (this.closed || this.closePromise) {
+        if (this.closed || this.closePromise || this.workerExited) {
             return Promise.reject(new DbError('E_CLOSED', 'CacheDb is closed'));
         }
         if (this.pending.size >= this.maxPending) {
@@ -187,7 +195,14 @@ export class CacheDb {
             }, this.writeTimeoutMs);
         }
         this.pending.set(id, job);
-        this.worker.postMessage({ id, op, args });
+        try {
+            this.worker.postMessage({ id, op, args });
+        } catch (e) {
+            // postMessage failing must not leave the job pending forever.
+            this.pending.delete(id);
+            clearTimeout(job.timer);
+            reject(new DbError('E_DB', `db worker unreachable: ${(e as Error).message ?? e}`));
+        }
         return promise;
     }
 
@@ -299,9 +314,18 @@ export class CacheDb {
             reject: () => resolve(),
         });
         // The worker checkpoints + exits cleanly on 'close'; terminate is the
-        // bounded fallback if it never does.
+        // bounded fallback if it never does. An already-exited worker resolves
+        // at once instead of waiting out the fallback.
         this.worker.once('exit', () => resolve());
-        this.worker.postMessage({ id, op: 'close', args: [] });
+        if (this.workerExited) {
+            resolve();
+        } else {
+            try {
+                this.worker.postMessage({ id, op: 'close', args: [] });
+            } catch {
+                resolve(); // dead worker; force-terminate below is still armed
+            }
+        }
         const force = setTimeout(() => {
             this.worker.terminate().then(() => resolve(), () => resolve());
         }, 10_000);

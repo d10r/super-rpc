@@ -430,6 +430,127 @@ test('v1 file is left untouched; cache opens a .v2 sibling', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('v1 redirect bumps the version suffix past a legacy-occupied sibling', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cachedb-v1b-'));
+    const mkLegacy = (p, val) => {
+        const d = new DatabaseSync(p);
+        d.exec('PRAGMA journal_mode=WAL');
+        d.exec('CREATE TABLE data(key TEXT PRIMARY KEY, val TEXT, ts INTEGER)');
+        d.prepare('INSERT INTO data VALUES(?, ?, 1)').run('k', val);
+        d.close();
+    };
+    const v1 = path.join(dir, 'cache.db');
+    const v2 = path.join(dir, 'cache.v2.db');
+    mkLegacy(v1, 'orig');
+    mkLegacy(v2, 'squatter'); // legacy-shaped file occupying the v2 slot
+    const s1 = fs.statSync(v1).size;
+    const s2 = fs.statSync(v2).size;
+
+    const db = await openDb(v1);
+    await db.pointPut('ns', 'm', 'k', 7);
+    await db.close();
+
+    // Neither legacy file is touched; the real db lands on the next version.
+    assert.equal(fs.statSync(v1).size, s1);
+    assert.equal(fs.statSync(v2).size, s2);
+    const v3 = path.join(dir, 'cache.v3.db');
+    assert.ok(fs.existsSync(v3), 'expected cache.v3.db when .v2 is a legacy file');
+    const check = new DatabaseSync(v3, { readOnly: true });
+    assert.equal(check.prepare('SELECT COUNT(*) AS c FROM point_results').get().c, 1);
+    check.close();
+    // reopening the v1 path lands on the same .v3 db
+    const db2 = await openDb(v1);
+    assert.equal(await db2.pointGet('ns', 'm', 'k'), 7);
+    await db2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('SQLITE_FULL preserves the error, restores accounting, and stays usable', async () => {
+    const crypto = require('node:crypto');
+    // Page quota makes SQLITE_FULL deterministic; random payload defeats
+    // compression so the write really needs those pages.
+    const db = await openDb(tmpDb('full'), 64 << 20, { maxPageCount: 40 });
+    await db.pointPut('ns', 'm', 'seed', 'x'.repeat(500));
+    const before = (await db.stats()).logicalUsedBytes;
+    const big = crypto.randomBytes(200_000).toString('hex');
+    await assert.rejects(db.pointPut('ns', 'm', 'huge', big), (e) => {
+        // The original SQLITE_FULL error must surface, never a ROLLBACK
+        // failure ("cannot rollback - no transaction is active").
+        assert.match(e.message, /full/i);
+        assert.ok(!/rollback/i.test(e.message), `rollback error leaked: ${e.message}`);
+        return e.code === 'E_FULL';
+    });
+    const st = await db.stats();
+    assert.equal(st.logicalUsedBytes, before, 'rolled-back write must not be accounted');
+    assert.equal(st.tables.point_results, 1);
+    // db remains consistent: reads work and the failure repeats identically
+    assert.equal((await db.pointGet('ns', 'm', 'seed')).length, 500);
+    await assert.rejects(
+        db.pointPut('ns', 'm', 'huge2', big),
+        (e) => e.code === 'E_FULL',
+    );
+    await db.close();
+});
+
+test('unclassifiable file with WAL residue fails closed to a sibling', async () => {
+    const crypto = require('node:crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cachedb-walres-'));
+    const v1 = path.join(dir, 'cache.db');
+    const d = new DatabaseSync(v1);
+    d.exec('PRAGMA journal_mode=WAL');
+    d.exec('CREATE TABLE data(key TEXT PRIMARY KEY, val TEXT, ts INTEGER)');
+    d.exec("INSERT INTO data VALUES('k','v',1)");
+    d.close();
+    // Fabricate the unsafe case: -wal residue + -shm uncreateable (a directory),
+    // so the read-only probe fails and a mutable open could recover INTO the
+    // file. The worker must fail closed — classify as legacy, use a sibling.
+    fs.rmSync(v1 + '-shm', { force: true });
+    fs.writeFileSync(v1 + '-wal', crypto.randomBytes(8192));
+    fs.mkdirSync(v1 + '-shm');
+    const before = fs.statSync(v1).size;
+
+    const db = await openDb(v1);
+    await db.pointPut('ns', 'm', 'k', 3);
+    await db.close();
+
+    assert.equal(fs.statSync(v1).size, before, 'unclassifiable file must not be modified');
+    assert.ok(fs.existsSync(path.join(dir, 'cache.v2.db')), 'expected versioned sibling db');
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('page cap derived from maxBytes bounds the main file; pressure remediates', async () => {
+    const crypto = require('node:crypto');
+    const maxBytes = 128 << 10;
+    const db = await openDb(tmpDb('cap'), maxBytes, { touchIntervalMs: 0 });
+    const val = crypto.randomBytes(6000).toString('hex'); // ~12KB encoded
+    for (let i = 0; i < 80; i++) {
+        try {
+            await db.pointPut('ns', 'm', 'k' + i, val);
+        } catch (e) {
+            // any admission failure must be a graceful E_FULL/E_QUOTA, never E_DB
+            assert.ok(
+                e.code === 'E_FULL' || e.code === 'E_QUOTA',
+                `unexpected error ${e.code}: ${e.message}`,
+            );
+        }
+    }
+    const st = await db.stats();
+    const capBytes = Math.max(64, Math.ceil((maxBytes * 1.5) / st.pageSize) + 16) * st.pageSize;
+    assert.ok(st.fileBytes <= capBytes, `file ${st.fileBytes} exceeds cap ${capBytes}`);
+    assert.ok(st.logicalUsedBytes <= maxBytes);
+    assert.equal(typeof st.diskFull.events, 'number');
+    assert.equal(typeof st.diskFull.retries, 'number');
+    // db still functional after cap pressure
+    await db.pointPut('ns', 'm', 'post', 'v');
+    assert.equal(await db.pointGet('ns', 'm', 'post'), 'v');
+    // reclaim: maintenance drains freelist and checkpoint bounds the WAL
+    await db.maintain();
+    const st2 = await db.stats();
+    assert.ok(st2.freelistPages <= st.freelistPages);
+    assert.ok(st2.fileBytes <= capBytes);
+    await db.close();
+});
+
 // ---------- misc ----------
 
 test('dropNamespace removes all durable rows for ns', async () => {
@@ -458,4 +579,23 @@ test('stats shape', async () => {
     assert.equal(st.maxBytes > 0, true);
     assert.equal(st.namespaces.ns1.logs, 1);
     await db.close();
+});
+
+test('sys:* meta keys are reserved (usage accounting blob is unreachable)', async () => {
+    const db = await openDb(tmpDb('syskey'));
+    await assert.rejects(db.metaPut('sys:usage', 'corrupt'), (e) => e.code === 'E_INVALID');
+    await assert.rejects(db.metaGet('sys:usage'), (e) => e.code === 'E_INVALID');
+    // normal keys unaffected
+    await db.metaPut('svc:key', 1);
+    assert.equal(await db.metaGet('svc:key'), 1);
+    await db.close();
+});
+
+test('close is idempotent; ops reject E_CLOSED afterwards', async () => {
+    const db = await openDb(tmpDb('closed'));
+    await db.pointPut('ns', 'm', 'k', 1);
+    await db.close();
+    await db.close(); // second close resolves, never hangs
+    await assert.rejects(db.pointGet('ns', 'm', 'k'), (e) => e.code === 'E_CLOSED');
+    await assert.rejects(db.pointPut('ns', 'm', 'k', 2), (e) => e.code === 'E_CLOSED');
 });

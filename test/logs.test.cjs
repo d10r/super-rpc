@@ -427,6 +427,11 @@ test('validateLogRow rejects malformed and out-of-rect data', () => {
     bad(g => { g.blockHash = '0xzz'; return g; }, /blockHash/);
     bad(g => { g.blockNumber = q(30); return g; }, /outside requested range/);
     bad(g => { g.address = addr(2); return g; }, /address outside/);
+    bad(g => { delete g.data; return g; }, /data/);
+    bad(g => { g.data = '0x1'; return g; }, /data/);
+    bad(g => { delete g.transactionIndex; return g; }, /transactionIndex/);
+    bad(g => { delete g.transactionHash; return g; }, /transactionHash/);
+    bad(g => { g.removed = 'false'; return g; }, /removed/);
     bad(g => { g.topics = [topic(9)]; return g; }, /topic0 outside/);
     bad(g => { g.removed = true; return g; }, /removed/);
     bad(g => { g.topics = [topic(7), 'bad']; return g; }, /topic/);
@@ -461,6 +466,7 @@ test('dedupeSortRows: numeric order, dedupe, conflict fault', () => {
 // ---------- LogsService integration ----------
 
 test('cold fill: grouped array, sorted merge, durable coverage', async () => {
+
     const db = new FakeDb();
     const l1 = mkLog(100, 0, { address: addr(1), topics: [topic(7)] });
     const l2 = mkLog(2500, 1, { address: addr(2), topics: [topic(7)] });
@@ -754,13 +760,13 @@ test('namespace rollover fences response; retry commits under new ns', async () 
     let release;
     const gate = new Promise(r => (release = r));
     let sent = 0;
-    const prim = upstream(async () => {
+    const arch = upstream(async () => {
         sent++;
-        if (sent === 1) await gate; // hold the first primary fill in-flight
+        if (sent === 1) await gate; // hold the first fill in-flight
         return ok([mkLog(10, 0, { address: addr(1), topics: [topic(7)] })]);
     });
     let epoch = 0;
-    const { ctx } = mkCtx({ F: 1999, primaryFloor: 0, primarySend: prim, generation: 0 });
+    const { ctx } = mkCtx({ F: 1999, archiveSend: arch, generation: 0 });
     ctx.ns = () => `t:1:g0:l${epoch}`; // logEpoch rolls ns only; generation stable
     const svc = new LogsService(db);
     const p = svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', topics: [topic(7)] }), ctx);
@@ -785,8 +791,56 @@ test('primary floor split: below floor archive, above primary', async () => {
     assert.equal(prim.seen.length, 1); // bucket 1
     assert.equal(arch.seen[0].params[0].toBlock, q(1999));
     assert.equal(prim.seen[0].params[0].fromBlock, q(2000));
+    // Durable coverage is an archive-authority claim: the primary fill served
+    // the response but committed nothing (watermark samples cannot prove the
+    // actual query's completeness).
     const provs = new Set(db.coverage.map(c => c.prov));
-    assert.ok(provs.has('archive') && provs.has('primary'));
+    assert.deepEqual([...provs], ['archive']);
+    assert.ok(db.coverage.every(c => c.hi <= 1999));
+    // Repeat: archive bucket still hits cache; the primary range is refetched.
+    await svc.execute(call({ fromBlock: '0x0', toBlock: q(3999), topics: [topic(7)] }), ctx);
+    assert.equal(arch.seen.length, 1);
+    assert.equal(prim.seen.length, 2);
+});
+
+test('primary fill is served but never durable (silent truncation is safe)', async () => {
+    const db = new FakeDb();
+    // Primary silently returns a truncated log set — undetectable per-row.
+    const prim = upstream(async () => ok([mkLog(2100, 0, { address: addr(1), topics: [topic(7)] })]));
+    const arch = upstream(async () => ok([]));
+    const { ctx } = mkCtx({ F: 3999, primaryFloor: 2000, archiveSend: arch, primarySend: prim });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: q(2000), toBlock: q(3999), address: addr(1), topics: [topic(7)] }), ctx);
+    assert.equal(rep.result.length, 1); // served for this request only
+    assert.equal(db.coverage.length, 0, 'primary fill must not commit coverage');
+    assert.equal(db.logs.length, 0, 'primary fill must not commit rows');
+    // A later identical request refetches — nothing was poisoned durably.
+    const rep2 = await svc.execute(call({ fromBlock: q(2000), toBlock: q(3999), address: addr(1), topics: [topic(7)] }), ctx);
+    assert.equal(prim.seen.length, 2);
+    assert.equal(rep2.result.length, 1);
+});
+
+test('failover excludes the send-time route, not the stale planned role', async () => {
+    const db = new FakeDb();
+    const arch = upstream(async () => ok([]));
+    // 'server' is transient: one same-route retry, then the alternate route.
+    const prim = upstream(async () => ({ error: { code: -32000, message: 'HTTP 500' } }));
+    let routeCalls = 0;
+    const { ctx } = mkCtx({ F: 1999, archiveSend: arch, primarySend: prim });
+    ctx.route = (lo, hi, exclude) => {
+        routeCalls++;
+        if (routeCalls === 1) return null; // plan-time: nothing eligible yet
+        if (exclude === 'primary') return { role: 'archive', send: arch };
+        return { role: 'primary', send: prim };
+    };
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', topics: [topic(7)] }), ctx);
+    // task.role stayed 'archive' (plan-time fallback) while the send-time
+    // route was 'primary'; excluding the stale role would loop back to the
+    // failing primary and never reach the archive.
+    assert.ok(rep.result !== undefined, `expected archive failover, got ${JSON.stringify(rep)}`);
+    assert.ok(arch.seen.length >= 1);
+    assert.ok(prim.seen.length >= 2); // original + one transient retry
 });
 
 test('envelope outage: failover to archive; all routes down yields error, never []', async () => {
@@ -821,4 +875,100 @@ test('volatile single-source: no durable rows, error propagates', async () => {
     const rep = await svc.execute(call({ fromBlock: q(50), toBlock: q(200), topics: [topic(7)] }), ctx);
     assert.equal(rep.error?.message, 'boom');
     assert.ok(db.coverage.every(c => c.hi <= 100)); // volatile range never committed
+});
+
+test('dedupeSortRows: casing/quantity variants are the same log, not a conflict', () => {
+    const r1 = rawLogRow(mkLog(0x10, 0));
+    const variant = mkLog(0x10, 0);
+    variant.blockHash = '0x' + variant.blockHash.slice(2).toUpperCase();
+    variant.address = '0x' + variant.address.slice(2).toUpperCase();
+    variant.topics = variant.topics.map(t => '0x' + t.slice(2).toUpperCase());
+    variant.data = variant.data.toUpperCase().replace('0X', '0x');
+    variant.transactionIndex = '0x0';
+    const out = dedupeSortRows([r1, rawLogRow(variant)]);
+    assert.equal(out.length, 1); // same canonical log: deduped, no false conflict
+});
+
+test('parseFilter redacts attacker-controlled field names in errors', () => {
+    const evil = 'https://evil.example/?' + 'x'.repeat(200);
+    assert.throws(
+        () => parseFilter({ fromBlock: '0x0', toBlock: '0x1', [evil]: 1 }),
+        e => {
+            assert.match(e.message, /^unsupported filter field: [\w.-]{1,32}$/);
+            assert.ok(!e.message.includes(evil), `raw key in: ${e.message}`);
+            return true;
+        },
+    );
+});
+
+test('oversized valid filter: exact verbatim passthrough, never cached', async () => {
+    const db = new FakeDb();
+    const big = Array.from({ length: 4100 }, (_, i) => addr(i));
+    const send = upstream(async c => ok([{ marker: 'passthrough' }]));
+    const { ctx } = mkCtx({ F: 1999, archiveSend: send });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: big, topics: [topic(7)] }), ctx);
+    assert.deepEqual(rep.result, [{ marker: 'passthrough' }]);
+    assert.equal(send.seen.length, 1);
+    // verbatim: original shape forwarded untouched to the volatile authority
+    assert.equal(send.seen[0].params[0].address.length, 4100);
+    assert.equal(db.coverage.length, 0);
+    assert.equal(db.logs.length, 0);
+    // blockHash selectors obey the same bound
+    const rep2 = await svc.execute(call({ blockHash: bhash(50), address: big }), ctx);
+    assert.equal(rep2.result.length, 1);
+    assert.equal(send.seen.length, 2);
+});
+
+test('2,000-address filter (Graph Node scale) stays inside the engine', async () => {
+    const db = new FakeDb();
+    const addrs = Array.from({ length: 2000 }, (_, i) => addr(i));
+    const send = upstream(async () => ok([]));
+    const { ctx } = mkCtx({ F: 1999, archiveSend: send });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: addrs, topics: [topic(7)] }), ctx);
+    assert.deepEqual(rep.result, []);
+    // chunked under the learned address cap, not passed through verbatim
+    assert.ok(send.seen.length >= 2);
+    assert.ok(send.seen.every(c => c.params[0].address.length <= 1000));
+    assert.ok(db.coverage.length > 0);
+});
+
+test('volatile fetch forwards the full positional topic predicate', async () => {
+    const db = new FakeDb();
+    const vol = upstream(async () => ok([]));
+    const fin = upstream(async () => ok([]));
+    const { ctx } = mkCtx({ F: 100, archiveSend: fin, volatileSource: 'archive' });
+    ctx.routeVolatile = () => ({ role: 'archive', send: vol });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(
+        call({ fromBlock: q(50), toBlock: q(200), address: addr(5), topics: [topic(7), null, [topic(8), topic(9)]] }),
+        ctx,
+    );
+    assert.deepEqual(rep.result, []);
+    assert.equal(vol.seen.length, 1);
+    assert.equal(vol.seen[0].params[0].address, addr(5));
+    assert.deepEqual(vol.seen[0].params[0].topics, [topic(7), null, [topic(8), topic(9)]]);
+    assert.equal(vol.seen[0].params[0].fromBlock, q(101));
+});
+
+test('wide range plans buckets in bounded windows', async () => {
+    const db = new FakeDb();
+    let maxInflightReads = 0;
+    let inflight = 0;
+    const origRead = db.logsRead.bind(db);
+    db.logsRead = async (...a) => {
+        inflight++;
+        maxInflightReads = Math.max(maxInflightReads, inflight);
+        await new Promise(r => setImmediate(r));
+        inflight--;
+        return origRead(...a);
+    };
+    const send = upstream(async () => ok([]));
+    const { ctx } = mkCtx({ F: 2000 * 150 - 1, archiveSend: send });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: q(2000 * 150 - 1), topics: [topic(7)] }), ctx);
+    assert.deepEqual(rep.result, []);
+    assert.ok(maxInflightReads <= 64, `planning window exceeded: ${maxInflightReads}`);
+    assert.ok(db.coverage.some(c => c.k === 149));
 });

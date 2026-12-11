@@ -7,9 +7,15 @@
  * a consistent view take a single snapshot transaction; payload decode happens
  * after commit so long fills don't hold the snapshot.
  *
+ * Disk budget: maxBytes bounds accounted payload (logicalUsed); the main file
+ * also grows by index/page overhead and freelist slack, so max_page_count
+ * caps it at maxBytes*DISK_HEADROOM plus a small schema reserve. The -wal is
+ * bounded separately (autocheckpoint ~1000 pages + maintenance checkpoints).
+ *
  * Legacy note: a v1 `data(key,val,ts)` file is NEVER modified in place (see
- * ARCHITECTURE rollout: leave the old file until operators approve reclaim).
- * When detected, the worker opens a `.v2` sibling path instead.
+ * ARCHITECTURE rollout: leave the old file until operators approve reclaim —
+ * a retained v1 file sits outside the disk budget entirely). When detected,
+ * the worker opens a `.v<N>` sibling path named for the schema version.
  */
 import { parentPort, workerData } from 'node:worker_threads';
 import { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
@@ -41,6 +47,9 @@ const VACUUM_MIN_FREELIST = 256; // pages
 const VACUUM_PAGES = 128; // bounded incremental_vacuum step
 const INT64_MAX = 9007199254740991; // Number.MAX_SAFE_INTEGER
 const LEGACY_TABLE = 'data'; // v1 cache.ts table; its presence marks a v1 file
+const DISK_HEADROOM = 1.5; // index/page overhead + freelist slack over accounted bytes
+const MIN_SCHEMA_PAGES = 16; // catalog + schema reserve for tiny budgets
+const MIN_CAP_PAGES = 64; // ~256KiB floor: schema + headroom on tiny quotas
 
 interface Usage {
     pointRows: number;
@@ -69,6 +78,8 @@ interface WorkerDataShape {
     lowWatermarkRatio?: number;
     maintenanceIntervalMs?: number;
     touchIntervalMs?: number;
+    /** Diagnostic cap on db file pages (SQLITE_FULL fault injection). */
+    maxPageCount?: number;
 }
 
 interface Statements {
@@ -122,7 +133,7 @@ const lowWatermark = Math.max(0, Math.floor(maxBytes * (wd.lowWatermarkRatio ?? 
 const touchMs = wd.touchIntervalMs ?? 60_000;
 const startedAt = Date.now();
 
-let dbPath: string = wd.path; // may be redirected to a .v2 sibling on v1 detection
+let dbPath: string = wd.path; // may be redirected to a .v<N> sibling on v1 detection
 let db: DatabaseSync;
 let S: Statements;
 let usageGet: StatementSync;
@@ -149,6 +160,9 @@ const evictions: EvictionStats = {
     runs: 0,
     lastAt: null,
 };
+
+/** SQLITE_FULL observations + remediation attempts on write ops (for stats). */
+const diskFull = { events: 0, retries: 0, lastAt: null as number | null };
 
 /** Per-namespace byte/row counters, persisted with usage; keeps stats() O(1). */
 const nsStats = new Map<string, NsStats>();
@@ -190,35 +204,23 @@ function main() {
     if (dbPath !== ':memory:') {
         fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
-    // Detect a v1 file BEFORE any pragma/write. Probe read-only first so a
-    // legacy WAL file is never touched (no -shm/-wal side files either); fall
-    // back to a read-write probe only when the file already exists.
-    let preOpened = false;
+    // Detect a v1 file BEFORE any pragma/write. A legacy file is never opened
+    // for writing; the cache lands on a `.v<N>` sibling named for the schema
+    // version (suffix bumps if that name is itself a legacy file).
     if (dbPath !== ':memory:' && fileSize(dbPath) > 0) {
-        try {
-            const probe = new DatabaseSync(dbPath, { readOnly: true });
-            const legacy = hasLegacyTable(probe);
-            probe.close();
-            if (legacy) dbPath = siblingPath(dbPath);
-        } catch {
-            const probe = new DatabaseSync(dbPath);
-            if (hasLegacyTable(probe)) {
-                probe.close();
-                dbPath = siblingPath(dbPath);
-            } else {
-                db = probe;
-                preOpened = true;
-            }
+        const stem = dbPath.endsWith('.db') ? dbPath.slice(0, -3) : dbPath;
+        for (let v = SCHEMA_VERSION; fileHasLegacyTable(dbPath); v++) {
+            dbPath = `${stem}.v${v}.db`;
         }
     }
-    if (!preOpened) db = new DatabaseSync(dbPath);
+    db = new DatabaseSync(dbPath);
     db.exec('PRAGMA journal_mode=WAL');
     db.exec('PRAGMA synchronous=NORMAL');
     db.exec('PRAGMA busy_timeout=5000');
     db.exec('PRAGMA auto_vacuum=INCREMENTAL');
     migrate();
-    activateIncrementalVacuum();
     loadUsage();
+    applyDiskCap();
     const interval = wd.maintenanceIntervalMs ?? 60_000;
     if (interval > 0) {
         timer = setInterval(() => {
@@ -232,16 +234,42 @@ function main() {
     }
 }
 
+/**
+ * True when `p` is an existing non-empty file carrying the v1 `data` table.
+ * Probes read-only first: a legacy file is never opened for writing. (A
+ * read-only WAL open may still create -shm/-wal side files when the directory
+ * is writable — sidecars only, never content.) When the read-only open fails
+ * and a -wal or -journal residue exists, a mutable open would risk recovery
+ * writes into the file, so we fail closed: report "legacy" and let the caller
+ * redirect to a versioned sibling. Only with no residue at all — when an RW
+ * open physically cannot alter the file — do we probe read-write.
+ */
+function fileHasLegacyTable(p: string): boolean {
+    if (fileSize(p) <= 0) return false;
+    try {
+        const probe = new DatabaseSync(p, { readOnly: true });
+        try {
+            return hasLegacyTable(probe);
+        } finally {
+            probe.close();
+        }
+    } catch {
+        if (fileSize(p + '-wal') > 0 || fileSize(p + '-journal') > 0) return true;
+        const probe = new DatabaseSync(p);
+        try {
+            return hasLegacyTable(probe);
+        } finally {
+            probe.close();
+        }
+    }
+}
+
 function hasLegacyTable(d: DatabaseSync): boolean {
     const row = get<{ name: string }>(
         d.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?"),
         LEGACY_TABLE,
     );
     return row !== undefined;
-}
-
-function siblingPath(p: string): string {
-    return p.endsWith('.db') ? p.slice(0, -3) + '.v2.db' : p + '.v2';
 }
 
 /**
@@ -270,11 +298,23 @@ function migrate() {
     db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
 }
 
-function activateIncrementalVacuum() {
-    const av = pragmaInt('auto_vacuum');
-    if (av !== 2 && pragmaInt('page_count') > 0) {
-        db.exec('VACUUM'); // one-time rebuild on our own file; bounded, off the HTTP loop
-    }
+/**
+ * Bound main-file page growth from the advertised disk budget. Headroom over
+ * maxBytes covers index/page overhead and freelist slack; MIN_SCHEMA_PAGES is
+ * the unavoidable catalog reserve even on tiny budgets. A retained
+ * preexisting file larger than the cap clamps the pragma to its current size:
+ * freelist reuse keeps writes working while maintenance shrinks it.
+ * `wd.maxPageCount` is the test-only override.
+ */
+function applyDiskCap() {
+    const pageSize = pragmaInt('page_size') || 4096;
+    const capPages =
+        wd.maxPageCount ??
+        Math.max(
+            MIN_CAP_PAGES,
+            Math.ceil((maxBytes * DISK_HEADROOM) / pageSize) + MIN_SCHEMA_PAGES,
+        );
+    db.exec(`PRAGMA max_page_count=${capPages}`);
 }
 
 /** Integer-valued PRAGMA (no AS-alias support in pragma syntax). */
@@ -497,7 +537,17 @@ function txWrite(fn: () => void) {
         persistUsage();
         db.exec('COMMIT');
     } catch (err) {
-        db.exec('ROLLBACK');
+        // SQLITE_FULL can auto-rollback the whole transaction: a second
+        // ROLLBACK would then throw, masking the original error AND skipping
+        // the counter restore. Roll back only when a tx is still open, and
+        // never let a rollback failure escape.
+        if (db.isTransaction) {
+            try {
+                db.exec('ROLLBACK');
+            } catch {
+                /* rollback failure must not mask the original error */
+            }
+        }
         Object.assign(usage, u);
         Object.assign(evictions, e);
         nsStats.clear();
@@ -733,9 +783,39 @@ function maintain() {
     postWriteEviction();
     const freelist = pragmaInt('freelist_count');
     if (freelist > VACUUM_MIN_FREELIST) {
+        // No-op on files opened without auto_vacuum (preexisting files are
+        // never VACUUMed); their freelist is bounded by the page cap + reuse.
         db.exec(`PRAGMA incremental_vacuum(${VACUUM_PAGES})`);
     }
     db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+}
+
+function isDiskFull(e: unknown): boolean {
+    return typeof e === 'object' && e !== null && 'errcode' in e && e.errcode === 13;
+}
+
+/**
+ * Best-effort physical-space recovery after SQLITE_FULL: drain the freelist
+ * (vacuum), evict down to the low watermark (freed pages become reusable),
+ * then checkpoint. Each step is independent; failures are swallowed so the
+ * retried write decides the outcome.
+ */
+function reclaimPages() {
+    try {
+        db.exec('PRAGMA incremental_vacuum');
+    } catch {
+        /* best effort */
+    }
+    try {
+        postWriteEviction();
+    } catch {
+        /* best effort */
+    }
+    try {
+        db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    } catch {
+        /* best effort */
+    }
 }
 
 // ---------- ops ----------
@@ -832,12 +912,22 @@ function opHeaderPut(ns: string, header: Header) {
     postWriteEviction();
 }
 
+const SYS_META_PREFIX = 'sys:'; // meta keys reserved for worker-internal state
+
 function opMetaGet(key: string): unknown {
+    if (key.startsWith(SYS_META_PREFIX)) {
+        throw new DbError('E_INVALID', `reserved meta key ${key}`);
+    }
     const row = get<{ value: Uint8Array }>(S.metaGet, key);
     return row ? decodeValue(row.value) : undefined;
 }
 
 function opMetaPut(key: string, value: unknown) {
+    if (key.startsWith(SYS_META_PREFIX)) {
+        // Public writes must not corrupt the persisted usage counters that
+        // eviction accounting depends on across restarts.
+        throw new DbError('E_INVALID', `reserved meta key ${key}`);
+    }
     S.metaPut.run(key, encodeValue(value));
 }
 
@@ -1110,7 +1200,13 @@ async function opLogsRead(
         }
         db.exec('COMMIT');
     } catch (e) {
-        db.exec('ROLLBACK');
+        if (db.isTransaction) {
+            try {
+                db.exec('ROLLBACK');
+            } catch {
+                /* keep the original error */
+            }
+        }
         throw e;
     }
 
@@ -1242,6 +1338,7 @@ function opStats() {
         maxBytes,
         lowWatermarkBytes: lowWatermark,
         evictions: { ...evictions },
+        diskFull: { ...diskFull },
         namespaces,
         worker: { uptimeMs: Date.now() - startedAt },
     };
@@ -1278,6 +1375,16 @@ function isOp(op: string): op is OpName {
     return op in handlers;
 }
 
+/** Write ops eligible for one SQLITE_FULL remediation pass + retry. */
+const REMEDIABLE_WRITE_OPS: Record<string, true> = {
+    pointPut: true,
+    headerPut: true,
+    logsPut: true,
+    metaPut: true,
+    invalidatePrimaryLogs: true,
+    dropNamespace: true,
+};
+
 interface InboundMsg {
     id: number;
     op: string;
@@ -1304,15 +1411,42 @@ function startServer() {
                 // IPC boundary: messages originate only from the CacheDb parent;
                 // re-checking argument shapes per call would duplicate the schema.
                 const invoke = handlers[op] as (...a: unknown[]) => unknown;
-                const result = await invoke(...args);
+                let result: unknown;
+                try {
+                    result = await invoke(...args);
+                } catch (e) {
+                    // SQLITE_FULL: write ops get one remediation pass — drain
+                    // freelist, evict to the watermark, checkpoint — then a
+                    // retry. Freed freelist pages are reused by new writes, so
+                    // a fragmented full file does not wedge permanently.
+                    if (!isDiskFull(e) || !REMEDIABLE_WRITE_OPS[op]) throw e;
+                    diskFull.events += 1;
+                    diskFull.retries += 1;
+                    diskFull.lastAt = Date.now();
+                    reclaimPages();
+                    try {
+                        result = await invoke(...args);
+                    } catch (e2) {
+                        if (isDiskFull(e2)) {
+                            diskFull.events += 1;
+                            diskFull.lastAt = Date.now();
+                        }
+                        throw e2;
+                    }
+                }
                 port.postMessage({ id, ok: true, result });
                 if (op === 'close') setImmediate(() => process.exit(0));
             } catch (e) {
-                const err = e as Error & { code?: string };
+                const err = e as Error & { code?: string; errcode?: number };
                 port.postMessage({
                     id,
                     ok: false,
-                    error: { code: err.code ?? 'E_DB', message: err.message ?? String(e) },
+                    // SQLite primary result 13 (SQLITE_FULL) gets a stable
+                    // E_FULL so callers can tell disk-full from logical quota.
+                    error: {
+                        code: err.errcode === 13 ? 'E_FULL' : (err.code ?? 'E_DB'),
+                        message: err.message ?? String(e),
+                    },
                 });
             }
         })();

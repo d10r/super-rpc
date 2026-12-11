@@ -1,15 +1,16 @@
 import process from 'node:process';
 import Fastify, { FastifyInstance } from 'fastify';
 import { Config, loadConfig, normalizeConfig } from './config';
-import { Logger, describeError, scrubText } from './logger';
-import { Metrics } from './metrics';
+import { Logger, describeError, scrubText, scrubSecrets, collectSecrets } from './logger';
+import { Metrics, metricMethod } from './metrics';
+import { ERR } from './rpc';
 import { CacheDb } from './db';
 import { ProxyService } from './proxy';
 import { LogsService } from './logs/cache';
 
 export { loadConfig, normalizeConfig } from './config';
 export type { Config, NetworkConfig, ServerConfig, PrimaryLogsMode } from './config';
-export { Logger, LogLevel, scrubText, describeError } from './logger';
+export { Logger, LogLevel, scrubText, scrubSecrets, collectSecrets, describeError } from './logger';
 export { Metrics } from './metrics';
 
 export interface ServiceOptions {
@@ -53,6 +54,12 @@ export interface Service {
 export async function createService(config: Config, options: ServiceOptions = {}): Promise<Service> {
     const normalized = normalizeConfig(config, options.logger);
     const logger = options.logger ?? new Logger(normalized.server.logLevel);
+    // Credential fragments from configured upstream URLs — providers can echo
+    // a bare API key/path token in diagnostics; registered on the logger and
+    // reused at the response/health boundaries below.
+    const secrets = collectSecrets(normalized.networks.flatMap(n => [n.primary, n.fallback]));
+    logger.addSecretUrls?.(normalized.networks.flatMap(n => [n.primary, n.fallback]));
+    const scrubBoundary = (s: string): string => scrubSecrets(scrubText(s), secrets);
     const { server } = normalized;
 
     if (process.env.WORKERS !== undefined) {
@@ -120,20 +127,98 @@ export async function createService(config: Config, options: ServiceOptions = {}
         app = Fastify({ bodyLimit: server.bodyLimit });
         const networkMap = new Map(normalized.networks.map(n => [n.name, n]));
         let activeRequests = 0;
+        const inflightByNet = new Map<string, number>();
         const proxyRef = proxy;
+
+        const noteInflight = (name: string, delta: number) => {
+            const n = (inflightByNet.get(name) ?? 0) + delta;
+            if (n <= 0) inflightByNet.delete(name); else inflightByNet.set(name, n);
+            metrics.setInflight(name, Math.max(0, n));
+        };
+        const methodOf = (it: unknown): string => {
+            if (it && typeof it === 'object' && 'method' in it && typeof it.method === 'string') {
+                return it.method;
+            }
+            return 'other';
+        };
+        // Legacy rpc_errors_total series: error_type is rpc_error|overloaded;
+        // correlate batch replies to methods by JSON-RPC id (notifications
+        // produce no reply, so positional alignment is impossible).
+        const noteWireErrors = (network: string, body: unknown, out: unknown) => {
+            const items = Array.isArray(body) ? body : [body];
+            const replies = Array.isArray(out) ? out : [out];
+            const methodById = new Map<unknown, string>();
+            for (const it of items) {
+                if (it && typeof it === 'object' && 'id' in it) {
+                    methodById.set(it.id, methodOf(it));
+                }
+            }
+            for (const r of replies) {
+                if (r && typeof r === 'object' && 'error' in r) {
+                    const e = r.error;
+                    const id = 'id' in r ? r.id : undefined;
+                    const code = e && typeof e === 'object' && 'code' in e ? e.code : undefined;
+                    metrics.error(network, metricMethod(methodById.get(id) ?? 'other'),
+                        code === ERR.OVERLOADED ? 'overloaded' : 'rpc_error');
+                }
+            }
+        };
+        // Upstream error text is forwarded to clients; strip URL path/query/
+        // userinfo so provider credentials can never leak in responses.
+        // error.data may be an arbitrarily nested diagnostic (values AND keys
+        // can carry URLs/tokens); recursion is depth-capped, and past the cap
+        // the subtree is scrubbed via stringify+reparse (dropped if
+        // unstringifiable, e.g. circular).
+        const scrubDeep = (v: unknown, depth: number): unknown => {
+            if (typeof v === 'string') return scrubBoundary(v);
+            if (v === null || typeof v !== 'object') return v;
+            if (depth >= 64) {
+                try {
+                    return JSON.parse(scrubBoundary(JSON.stringify(v)));
+                } catch {
+                    return '<redacted>';
+                }
+            }
+            if (Array.isArray(v)) return v.map((x) => scrubDeep(x, depth + 1));
+            const o: Record<string, unknown> = {};
+            for (const [k, val] of Object.entries(v)) {
+                o[scrubBoundary(k)] = scrubDeep(val, depth + 1);
+            }
+            return o;
+        };
+        const scrubOut = (out: unknown): unknown => {
+            const replies = Array.isArray(out) ? out : [out];
+            for (const r of replies) {
+                if (r && typeof r === 'object' && 'error' in r) {
+                    const e = r.error;
+                    if (typeof e === 'string') {
+                        r.error = scrubBoundary(e);
+                    } else if (e && typeof e === 'object') {
+                        if ('message' in e && typeof e.message === 'string') e.message = scrubBoundary(e.message);
+                        if ('data' in e && e.data !== undefined) e.data = scrubDeep(e.data, 0);
+                    }
+                }
+            }
+            return out;
+        };
 
         app.post<{ Params: { networkName: string } }>('/:networkName', async (request, reply) => {
             const { networkName } = request.params;
             if (!networkMap.has(networkName)) {
                 reply.code(404);
-                return { error: { code: -32602, message: 'Network not found in config' } };
+                return { error: { code: ERR.INVALID_PARAMS, message: 'Network not found in config' } };
             }
             if (activeRequests >= server.maxConcurrent) {
+                const items = Array.isArray(request.body) ? request.body : [request.body];
+                for (const it of items) {
+                    metrics.error(networkName, metricMethod(methodOf(it)), 'overloaded');
+                }
                 reply.code(503);
-                return { error: { code: -32005, message: 'Service overloaded' } };
+                return { error: { code: ERR.OVERLOADED, message: 'Service overloaded' } };
             }
 
             activeRequests += 1;
+            noteInflight(networkName, 1);
             try {
                 const out = await proxyRef.handle(networkName, request.body);
                 if (out === null) {
@@ -141,18 +226,26 @@ export async function createService(config: Config, options: ServiceOptions = {}
                     reply.code(204);
                     return;
                 }
-                return out;
+                noteWireErrors(networkName, request.body, out);
+                return scrubOut(out);
             } finally {
+                noteInflight(networkName, -1);
                 activeRequests -= 1;
             }
         });
 
         app.get('/health', async () => {
+            const networks = proxyRef.health();
+            for (const v of Object.values(networks)) {
+                if (v && typeof v === 'object' && 'error' in v && typeof v.error === 'string') {
+                    v.error = scrubBoundary(v.error);
+                }
+            }
             return {
                 status: 'OK',
                 activeRequests,
                 pid: process.pid,
-                networks: proxyRef.health(),
+                networks,
             };
         });
 

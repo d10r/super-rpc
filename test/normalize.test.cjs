@@ -110,6 +110,75 @@ test('bare 32-byte selector on hash-capable methods is a hash, not a number', ()
     assert.equal(r.selector.kind, 'hash');
 });
 
+test('EIP-1898 number objects: extra fields bypass verbatim, never silently dropped', () => {
+    // requireCanonical on a blockNumber object is spec-invalid -> forward
+    // verbatim, never cache, never drop the field
+    const r = N.parseBlockSelector({ blockNumber: '0x10', requireCanonical: true });
+    assert.equal(r.sel.kind, 'height');
+    assert.equal(r.bypass, true);
+    const n = norm('eth_getBalance', [A, { blockNumber: '0x10', requireCanonical: true }]);
+    assert.equal(n.bypassCache, true);
+    assert.deepEqual(n.params[1], { blockNumber: '0x10', requireCanonical: true });
+    // arbitrary extension fields behave the same
+    const n2 = norm('eth_getBalance', [A, { blockNumber: '0x10', custom: 1 }]);
+    assert.equal(n2.bypassCache, true);
+    assert.deepEqual(n2.params[1], { blockNumber: '0x10', custom: 1 });
+});
+
+test('hash-only methods reject numeric/tag/number-object selectors', () => {
+    // a numeric spelling must NOT be resolved to a height and served — the
+    // client gets invalid-params, matching the upstream's own verdict
+    for (const m of ['eth_getBlockByHash', 'eth_getBlockTransactionCountByHash']) {
+        assert.equal(N.normalizeCall(m, ['0x10']).ok, false, `${m} numeric`);
+        assert.equal(N.normalizeCall(m, [16]).ok, false, `${m} number`);
+        assert.equal(N.normalizeCall(m, ['latest']).ok, false, `${m} tag`);
+        assert.equal(N.normalizeCall(m, [{ blockNumber: '0x10' }]).ok, false, `${m} number object`);
+        // legacy bare-hash and EIP-1898 forms still work
+        assert.equal(N.normalizeCall(m, [H]).ok, true, `${m} bare hash`);
+        assert.equal(N.normalizeCall(m, [{ blockHash: H }]).ok, true, `${m} eip1898`);
+        assert.equal(N.normalizeCall(m, [H, true]).ok, m === 'eth_getBlockByHash', `${m} arity`);
+    }
+    // receipts keep accepting number/tag/hash spellings
+    assert.equal(norm('eth_getBlockReceipts', ['0x10']).selector.kind, 'height');
+    assert.equal(norm('eth_getBlockReceipts', ['finalized']).selector.kind, 'tag');
+    assert.equal(norm('eth_getBlockReceipts', [H]).selector.kind, 'hash');
+});
+
+test('malformed known call fields bypass verbatim (never altered)', () => {
+    // non-hex 'to' is forwarded verbatim — lowercasing '0X..' into valid hex
+    // would silently alter the executed call
+    const n = norm('eth_call', [{ to: '0XABCDEF', data: '0x12' }, 'latest']);
+    assert.equal(n.bypassCache, true);
+    assert.equal(n.params[0].to, '0XABCDEF');
+    const n2 = norm('eth_call', [{ to: 42 }, 'latest']);
+    assert.equal(n2.bypassCache, true);
+    assert.equal(n2.params[0].to, 42);
+    const n3 = norm('eth_call', [{ to: A, data: 99 }, 'latest']);
+    assert.equal(n3.bypassCache, true);
+    assert.equal(n3.params[0].data, 99);
+    // non-array accessList is unmodeled -> bypass verbatim
+    const n4 = norm('eth_call', [{ to: A, accessList: 'bogus' }, 'latest']);
+    assert.equal(n4.bypassCache, true);
+    assert.equal(n4.params[0].accessList, 'bogus');
+    // to: null (contract creation) is a valid shape: verbatim, no bypass
+    const n5 = norm('eth_call', [{ to: null, data: '0x12' }, 'latest']);
+    assert.equal(n5.bypassCache, undefined);
+    assert.equal(n5.params[0].to, null);
+});
+
+test('selectorWire honors certified number/hash substitution for resolved hash selectors', () => {
+    const hashSel = N.parseBlockSelector({ blockHash: H, requireCanonical: true }).sel;
+    // 'number'/'hash' are only emitted by callers that certified the target —
+    // the wire must not silently keep an eip1898 object they can't serve
+    assert.equal(N.selectorWire(hashSel, { height: 16, hash: H }, 'number'), '0x10');
+    assert.equal(N.selectorWire(hashSel, { height: 16, hash: H }, 'hash'), H);
+    assert.deepEqual(N.selectorWire(hashSel, { height: 16, hash: H }, 'eip1898'),
+        { blockHash: H, requireCanonical: true });
+    // height/tag selectors translate to the requested form as before
+    const numSel = N.parseBlockSelector('0x10').sel;
+    assert.equal(N.selectorWire(numSel, { height: 16, hash: H }, 'hash'), H);
+});
+
 test('data/input aliases: agree collapses, disagree bypasses verbatim', () => {
     const agree = norm('eth_call', [{ to: A, data: '0x12', input: '0x12' }, 'latest']);
     assert.deepEqual(agree.params[0].data, '0x12');

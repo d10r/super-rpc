@@ -229,9 +229,11 @@ const FINGERPRINTS: Array<{ kind: UpstreamErrorKind; patterns: RegExp[] }> = [
 
 const RETH_HINT = /earliest available (\d+)/i;
 
+// Kinds Upstream synthesizes into error.data on transport/envelope failures;
+// honoring them preserves splittable/fallback flags on re-classification.
 const SYNTHETIC_KINDS: Record<string, true> = {
     timeout: true, transport: true, server: true, malformed: true,
-    circuit: true, rate_limited: true,
+    circuit: true, rate_limited: true, limit_results: true, limit_batch: true,
 };
 
 // Synthetic transport errors carry {kind} in error.data; honored first.

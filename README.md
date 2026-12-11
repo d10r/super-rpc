@@ -25,7 +25,9 @@ server:
   dbPath: "/app/data/cache.db"
   logLevel: "info"              # debug, info, warn, error, none
   # metricsPort: 4510           # METRICS_PORT env overrides; 0 disables
-  # dbMaxBytes: 8589934592      # cache DB disk budget (8 GiB)
+  # dbMaxBytes: 8589934592      # accounted cache payload budget (8 GiB); the main
+                              # DB file may exceed it transiently (~1.5x headroom,
+                              # 256 KiB minimum) — WAL and a retained v1 file are outside it
   # bodyLimit: 1048576          # max POST body bytes
   # maxConcurrent: 500          # 503 beyond this in-flight cap
   # upstreamTimeoutMs: 30000
@@ -51,9 +53,15 @@ networks:
 
 `primary` and `fallback` keep their meaning when both are present; at least
 one is required. A sole upstream serves all traffic; identical URLs are
-deduplicated. `primaryLogsMode` selects the dual-provider log policy
-(`verified_watermark` default; `archive_only` never trusts primary log
-retention) and is ignored for sole-upstream networks.
+deduplicated. `primaryLogsMode` selects the dual-provider log-verification
+policy (`verified_watermark` default runs retention probes/canaries as
+diagnostics; `archive_only` skips trusting the primary's log-retention model
+entirely). Client log reads are always served by the canonical archive in
+dual-upstream mode — samples can never prove an unsampled range complete —
+and the mode is ignored for sole-upstream networks.
+
+Upstream URLs may embed API keys in userinfo, path or query; those fragments
+are redacted from logs, `/health` and client-facing error responses.
 
 ## Running
 
@@ -107,6 +115,8 @@ npm run sim     # seeded sync simulator (test/sim.cjs)
   (`cache.db` → `cache.v2.db`) — the old file is preserved until operators
   approve reclaiming it. Prefer keeping the same `dbPath`; pointing at a
   fresh path works too.
+- Compose sets `stop_grace_period: 20s` so Docker's kill grace exceeds the
+  15s `shutdownTimeoutMs` drain budget; keep it ≥ your configured budget.
 - Ensure room for archive warm-up plus WAL headroom before rollout; size the
   volume and `MAX_CACHE_BYTES`/`server.dbMaxBytes` accordingly. Health and
   metrics listeners are unchanged (`/health`, `:4510/metrics`).
