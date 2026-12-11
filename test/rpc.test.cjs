@@ -501,37 +501,54 @@ const logFetches = (up, addr) => up.log.filter(e => e.method === 'eth_getLogs' &
   e.params && e.params[0] && e.params[0].address === addr);
 
 const netHealth = async (w) => (await w.svc.health()).networks.t;
-// ----------------------------------- strict delivery: authority-only reads
-// The verified_watermark probes/canaries still run as diagnostics (the floor
-// may go finite), but a sample can never prove an unsampled range complete —
-// client log reads are ALWAYS served by the canonical authority in dual mode,
-// and only authority fills may commit durable coverage.
-test('strict delivery: healthy primary never serves client log reads', { timeout: 120000 }, async (t) => {
-  const { chain, tok } = mkDenseChain();
-  const w = await mkWorld({ chain, server: { refreshIntervalMs: 300 } });
+// ----------------- verified watermark: honest-primary primary-first reads
+// Under the honest-primary model an anchored, healthy primary serves
+// finalized reads where per-capability retention evidence covers the height
+// (probes bound `earliest`; log reads additionally need the canary gate and
+// the safety-margin floor). The authority is always the fallback: errors,
+// nulls and invalid payloads on primary fall through to the archive, and
+// validated fills — whichever side produced them — admit to the durable
+// cache. Coverage admitted from primary is fenced by the log epoch.
+test('verified watermark: eligible log ranges served by primary; repeats hit committed coverage', { timeout: 120000 }, async (t) => {
+  const { chain, tok, b } = mkDenseChain();
+  // long refresh cadence: probe rounds are driven by explicit refresh() calls,
+  // keeping upstream attribution fully deterministic in the assertion window
+  const w = await mkWorld({ chain });
   t.after(() => w.cleanup());
   const { primary, archive, rpc } = w;
   const Fh = chain.finalizedHeight();
 
-  // diagnostics still gather evidence — the floor may go finite
-  await waitFor(async () => {
+  // drive probe/canary rounds until the floor marks some range eligible
+  let floor;
+  for (let i = 0; i < 40; i++) {
+    await w.svc.inner.proxy.refresh();
     const n = await netHealth(w);
-    return n && typeof n.primaryLogsFloor === 'number' ? n : undefined;
-  }, { timeout: 30000, what: 'watermark diagnostics active' });
-
+    if (n && typeof n.primaryLogsFloor === 'number' && n.eligibleForPrimaryLogs) { floor = n.primaryLogsFloor; break; }
+  }
+  assert.equal(typeof floor, 'number', 'primary log eligibility never opened');
   primary.reset(); archive.reset();
-  const fHi = { fromBlock: qty(0), toBlock: qty(Fh), address: tok };
+  const fHi = { fromBlock: qty(floor), toBlock: qty(Fh), address: tok };
   const rHi = await rpc.call('eth_getLogs', [fHi]);
-  assert.deepEqual(canonLogs(rHi.json.result), canonLogs(w.oracle.logs(fHi)), 'logs must equal oracle');
-  assert.equal(logFetches(primary, tok).length, 0, 'client log reads must never hit primary');
-  assert.ok(logFetches(archive, tok).length > 0, 'authority must serve the fill');
+  assert.deepEqual(canonLogs(rHi.json.result), canonLogs(w.oracle.logs(fHi)),
+    'primary-served logs must equal oracle');
+  assert.ok(logFetches(primary, tok).length > 0, 'eligible range must be filled from primary');
 
-  // committed archive coverage -> pure hit
+  // committed coverage (archive + primary provenance) -> pure hit
   primary.reset(); archive.reset();
   const rHi2 = await rpc.call('eth_getLogs', [fHi]);
   assert.deepEqual(canonLogs(rHi2.json.result), canonLogs(w.oracle.logs(fHi)), 'covered range must equal oracle');
   assert.equal(logFetches(primary, tok).length + logFetches(archive, tok).length, 0,
-    'committed archive coverage must be a pure hit');
+    'committed coverage must be a pure hit');
+
+  // below the floor the whole rectangle stays on the authority — never
+  // primary. The floor can only drop to earliest+margin+1 as evidence
+  // descends, so [0, MARGIN] is unconditionally below it.
+  primary.reset(); archive.reset();
+  const fLo = { fromBlock: qty(0), toBlock: qty(Math.min(MARGIN, Fh - 1)), address: b };
+  const rLo = await rpc.call('eth_getLogs', [fLo]);
+  assert.deepEqual(canonLogs(rLo.json.result), canonLogs(w.oracle.logs(fLo)), 'below-floor logs must equal oracle');
+  assert.equal(logFetches(primary, b).length, 0, 'below-floor client log reads must never hit primary');
+  assert.ok(logFetches(archive, b).length > 0, 'authority must serve below-floor fills');
 });
 
 test('strict delivery: silently truncated primary never reaches the client', { timeout: 120000 }, async (t) => {
@@ -549,50 +566,90 @@ test('strict delivery: silently truncated primary never reaches the client', { t
   assert.equal(clientFetches.length, 0, 'no client log fetch may hit primary');
 });
 
-test('strict delivery: unverifiable point reads are authority-only and still cached', { timeout: 120000 }, async (t) => {
-  const w = await mkWorld();
+test('verified primary: proven point reads served primary-first; fault falls back to archive', { timeout: 120000 }, async (t) => {
+  // dense chain: every probe/canary height is evidential, so all point
+  // capabilities earn positive retention evidence quickly. A long refresh
+  // cadence keeps the world quiescent — probe rounds are driven by explicit
+  // refresh() calls so upstream attribution is fully deterministic.
+  const { chain } = mkDenseChain(12);
+  const w = await mkWorld({ chain, server: { upstreamTimeoutMs: 2000 } });
   t.after(() => w.cleanup());
-  const { primary, archive, rpc, chain } = w;
-  await settle([primary, archive]);
+  const { primary, archive, rpc } = w;
   const Fh = w.F();
-  const token = w.dyn.tokens[0] || STATIC.resolver;
-  const nonEmpty = chain.blocks.slice(0, Fh).find(b => b.transactions.length > 0);
-  assert.ok(nonEmpty, 'need a non-empty block fixture');
+  let wms;
+  for (let i = 0; i < 40; i++) {
+    await w.svc.inner.proxy.refresh();
+    const n = await netHealth(w);
+    wms = n && n.watermarks;
+    if (wms && typeof wms.blocks.earliest === 'number' &&
+        typeof wms.state.earliest === 'number' && typeof wms.receipts.earliest === 'number') break;
+  }
+  assert.ok(wms && typeof wms.blocks.earliest === 'number' &&
+    typeof wms.state.earliest === 'number' && typeof wms.receipts.earliest === 'number',
+    'point-capability watermarks never bounded');
+  const earliest = Math.max(wms.blocks.earliest, wms.state.earliest, wms.receipts.earliest);
+  const h = Math.min(Fh - 1, Math.max(earliest, 1));
+  const nonEmpty = chain.blocks.slice(0, Fh).find(b => unqty(b.number) >= earliest && b.transactions.length > 0);
+  assert.ok(nonEmpty, 'need a non-empty block at/above proven earliest');
+  const nh = unqty(nonEmpty.number);
+
   primary.reset(); archive.reset();
-  // state, receipts and tx bodies cannot be verified per-query -> authority only
-  const r1 = await expect(t, w, 'eth_call', [{ to: token, data: encodeCall('decimals()', [], []) }, qty(Fh - 3)]);
-  await expect(t, w, 'eth_getBalance', [STATIC.host, qty(Fh - 3)]);
-  await expect(t, w, 'eth_getCode', [STATIC.cfa, qty(Fh - 3)]);
-  await expect(t, w, 'eth_getStorageAt', [STATIC.cfa, '0x0', qty(Fh - 3)]);
-  await expect(t, w, 'eth_getBlockReceipts', [qty(unqty(nonEmpty.number))]);
+  await expect(t, w, 'eth_call', [{ to: STATIC.resolver, data: encodeCall('decimals()', [], []) }, qty(h)]);
+  await expect(t, w, 'eth_getBalance', [STATIC.host, qty(h)]);
+  await expect(t, w, 'eth_getCode', [STATIC.cfa, qty(h)]);
+  await expect(t, w, 'eth_getStorageAt', [STATIC.cfa, '0x0', qty(h)]);
+  await expect(t, w, 'eth_getBlockByNumber', [qty(nh), true]);
+  await expect(t, w, 'eth_getBlockReceipts', [qty(nh)]);
   await expect(t, w, 'eth_getTransactionReceipt', [nonEmpty.transactions[0].hash]);
   await expect(t, w, 'eth_getTransactionByHash', [nonEmpty.transactions[0].hash]);
   for (const m of ['eth_call', 'eth_getBalance', 'eth_getCode', 'eth_getStorageAt',
-    'eth_getBlockReceipts', 'eth_getTransactionReceipt', 'eth_getTransactionByHash']) {
-    assert.equal(methodCalls(primary, m).length, 0, `${m} must not be served by primary in dual mode`);
+    'eth_getBlockByNumber', 'eth_getBlockReceipts', 'eth_getTransactionReceipt', 'eth_getTransactionByHash']) {
+    assert.ok(methodCalls(primary, m).length > 0, `${m} should be served primary-first at proven heights`);
   }
-  // durable admission still works via the authority: repeats are pure hits
-  primary.reset(); archive.reset();
-  const r2 = await rpc.call('eth_call', [{ to: token, data: encodeCall('decimals()', [], []) }, qty(Fh - 3)]);
-  assert.deepEqual(r2.json.result, r1.json.result);
-  const r3 = await rpc.call('eth_getTransactionReceipt', [nonEmpty.transactions[0].hash]);
-  assert.ok(!r3.json.error, `cached receipt must replay: ${JSON.stringify(r3.json.error)}`);
-  assert.equal(upCalls(primary, archive), 0, 'repeat reads must hit the durable cache');
-});
 
+  // durable admission of validated primary data: repeats are pure hits.
+  // (eth_getCode returns '0x' for the EOA — a valid admissible result, unlike
+  // a reverted eth_call which is a terminal passthrough and never admits.)
+  primary.reset(); archive.reset();
+  const r2 = await rpc.call('eth_getCode', [STATIC.cfa, qty(h)]);
+  const r3 = await rpc.call('eth_getTransactionReceipt', [nonEmpty.transactions[0].hash]);
+  primary.reset(); archive.reset();
+  const r2b = await rpc.call('eth_getCode', [STATIC.cfa, qty(h)]);
+  assert.deepEqual(r2b.json.result, r2.json.result, 'admitted code must replay');
+  const r3b = await rpc.call('eth_getTransactionReceipt', [nonEmpty.transactions[0].hash]);
+  assert.deepEqual(r3b.json.result, r3.json.result, 'admitted receipt must replay');
+  for (const m of ['eth_getCode', 'eth_getTransactionReceipt']) {
+    const pc = methodCalls(primary, m), ac = methodCalls(archive, m);
+    assert.equal(pc.length + ac.length, 0, `${m} repeat must hit the durable cache`);
+  }
+
+
+  // primary fault (hang -> timeout) on a fresh target at the same proven
+  // height: the primary is the first candidate, times out, archive serves
+  primary.hang = true;
+  const rf = await rpc.call('eth_getBalance', [STATIC.gda, qty(h)]);
+  primary.hang = false;
+  const vf = verify('eth_getBalance', [STATIC.gda, qty(h)], rf, w.oracle, 'hang-fallback');
+  ok(t, vf, 'eth_getBalance under primary hang');
+  assert.ok(methodCalls(archive, 'eth_getBalance').some(e => e.params && e.params[0] === STATIC.gda),
+    'hang must fall back to the authority');
+});
 test('gate diagnostics fence coverage after failed canary; reads stay correct', { timeout: 120000 }, async (t) => {
   const { chain, tok } = mkDenseChain(11);
   const canary = { primaryLogsCanaryRecheckMs: 400, primaryLogsCanaryValidMs: 1500 };
-  const w = await mkWorld({ chain, server: { refreshIntervalMs: 300 }, net: canary });
+  const w = await mkWorld({ chain, net: canary });
   t.after(() => w.cleanup());
   const { primary, archive, rpc } = w;
   const Fh = chain.finalizedHeight();
 
-  const h0 = await waitFor(async () => {
+  let epoch0;
+  for (let i = 0; i < 60; i++) {
+    await w.svc.inner.proxy.refresh();
     const n = await netHealth(w);
-    return n && typeof n.primaryLogsFloor === 'number' ? n : undefined;
-  }, { timeout: 30000, what: 'gate diagnostics open' });
-  const epoch0 = h0.logEpoch;
+    if (n && typeof n.primaryLogsFloor === 'number') { epoch0 = n.logEpoch; break; }
+    await new Promise(r => setTimeout(r, 150)); // canary recheck throttle
+  }
+  assert.equal(typeof epoch0, 'number', 'gate diagnostics never opened');
 
   const fHi = { fromBlock: qty(0), toBlock: qty(Fh), address: tok };
   const rHi = await rpc.call('eth_getLogs', [fHi]);
@@ -601,10 +658,14 @@ test('gate diagnostics fence coverage after failed canary; reads stay correct', 
   // failed canary evidence: primary starts silently pruning everything below
   // the chain tip -> the epoch fence fires and committed coverage is dropped
   primary.silentLogsBelow = chain.head + 1;
-  await waitFor(async () => {
+  let fenced = false;
+  for (let i = 0; i < 60 && !fenced; i++) {
+    await w.svc.inner.proxy.refresh();
     const n = await netHealth(w);
-    return n && n.logEpoch > epoch0 ? n : undefined;
-  }, { timeout: 30000, what: 'fence after failed canary' });
+    fenced = !!(n && n.logEpoch > epoch0);
+    if (!fenced) await new Promise(r => setTimeout(r, 150)); // canary recheck throttle
+  }
+  assert.ok(fenced, 'epoch fence did not fire after failed canary');
 
   primary.reset(); archive.reset();
   const rHi2 = await rpc.call('eth_getLogs', [fHi]);
@@ -618,6 +679,86 @@ test('gate diagnostics fence coverage after failed canary; reads stay correct', 
   assert.deepEqual(canonLogs(rHi3.json.result), canonLogs(w.oracle.logs(fHi)), 're-filled coverage must hit');
   assert.equal(logFetches(primary, tok).length + logFetches(archive, tok).length, 0,
     're-filled archive coverage must be a pure hit');
+});
+
+test('below-floor poison: silently missing primary data defers to archive and records evidence', { timeout: 120000 }, async (t) => {
+  // primary silently lacks history below its floor: individual tx lookups
+  // answer null (silent prune) while point reads error with an explicit Reth
+  // hint — both must produce correct archive-served results and the missing
+  // tx must become negative evidence at the resolved height
+  const w = await mkWorld({
+    prim: { faults: { floors: { state: SF, blocks: null, receipts: null, logs: null }, pruneError: 'reth', txLookupFloor: SF } },
+  });
+  t.after(() => w.cleanup());
+  const { primary, archive, rpc, chain } = w;
+  // receipts evidence must be bounded for the primary to act as tx locator;
+  // drive probe rounds deterministically (quiescent long-cadence world)
+  for (let i = 0; i < 40; i++) {
+    await w.svc.inner.proxy.refresh();
+    const n = await netHealth(w);
+    if (n && n.watermarks && typeof n.watermarks.receipts.earliest === 'number') break;
+  }
+  const wms0 = (await netHealth(w)).watermarks;
+  assert.equal(typeof wms0.receipts.earliest, 'number', 'receipts watermark never bounded');
+
+  // below-floor state read: Reth hint error -> archive serves, floor narrows
+  const token = w.dyn.tokens[0] || STATIC.resolver;
+  const below = Math.max(2, SF - 30);
+  await expect(t, w, 'eth_call', [{ to: token, data: encodeCall('decimals()', [], []) }, qty(below)]);
+  primary.reset(); archive.reset();
+  await expect(t, w, 'eth_call', [{ to: token, data: encodeCall('name()', [], []) }, qty(below)]);
+  assert.equal(methodCalls(primary, 'eth_call').length, 0,
+    'once the floor is learned, below-floor reads go straight to archive');
+
+  // tx lookup below the primary's silent lookup floor: primary answers null,
+  // the authority serves the verified receipt — and the answer is durable
+  const old = chain.blocks.slice(0, SF - 5).find(b => b.transactions.length > 0);
+  assert.ok(old, 'need a tx below the lookup floor');
+  primary.reset(); archive.reset();
+  const txh = old.transactions[0].hash;
+  const rr = await expect(t, w, 'eth_getTransactionReceipt', [txh]);
+  assert.equal(rr.json.result.blockHash, old.hash);
+  assert.ok(methodCalls(primary, 'eth_getTransactionReceipt').length > 0,
+    'tx lookup must still try the anchored primary first');
+  assert.ok(methodCalls(archive, 'eth_getTransactionReceipt').length > 0,
+    'archive must serve the tx the primary silently lacked');
+  primary.reset(); archive.reset();
+  const rr2 = await rpc.call('eth_getTransactionReceipt', [txh]);
+  assert.deepEqual(rr2.json.result, rr.json.result, 'admitted receipt must replay');
+  assert.equal(upCalls(primary, archive), 0, 'repeat tx read must hit the durable cache');
+});
+
+test('near-head volatile logs prefer fresh anchored primary; lagging primary falls back', { timeout: 120000 }, async (t) => {
+  const { chain, tok } = mkDenseChain(14);
+  const w = await mkWorld({ chain });
+  t.after(() => w.cleanup());
+  const { primary, archive, rpc } = w;
+  const Fh = chain.finalizedHeight();
+  const tip = unqty(chain.blocks[chain.blocks.length - 1].number);
+
+  // primary head observed via explicit refresh: strictly-above-F volatile
+  // ranges prefer it when it provably covers the bounds
+  await w.svc.inner.proxy.refresh();
+  const n0 = await netHealth(w);
+  const p0 = n0 && n0.upstreams.find(u => u.role === 'primary');
+  assert.ok(p0 && p0.head >= tip, 'primary head must cover the requested range');
+  const fV = { fromBlock: qty(Fh + 1), toBlock: 'latest', address: tok };
+  primary.reset(); archive.reset();
+  const rV = await rpc.call('eth_getLogs', [fV]);
+  assert.deepEqual(canonLogs(rV.json.result), canonLogs(w.oracle.logs(fV)), 'volatile logs must equal oracle');
+  assert.ok(logFetches(primary, tok).length > 0, 'near-head volatile range must prefer the live primary');
+
+  // lag behind the requested head -> bounds no longer provably covered
+  primary.lag = 40;
+  await w.svc.inner.proxy.refresh();
+  const n1 = await netHealth(w);
+  const p1 = n1 && n1.upstreams.find(u => u.role === 'primary');
+  assert.ok(p1 && p1.head <= tip - 40, 'lagged primary head must be observed');
+  primary.reset(); archive.reset();
+  const rL = await rpc.call('eth_getLogs', [fV]);
+  assert.deepEqual(canonLogs(rL.json.result), canonLogs(w.oracle.logs(fV)), 'lagged read must still equal oracle');
+  assert.equal(logFetches(primary, tok).length, 0, 'lagging primary must not serve the range');
+  assert.ok(logFetches(archive, tok).length > 0, 'archive must take the lagged read');
 });
 
 // ----------------------------------------------------------- ingress shape
@@ -648,11 +789,14 @@ test('EIP-1898: wire honors requireCanonical; hash-only methods reject non-hash 
   await settle([primary, archive]);
   const Fh = w.F();
   const blk = chain.block(Fh - 2);
-  // requireCanonical carried to the authority verbatim in the object form
+  // requireCanonical carried verbatim in the object form to whichever
+  // upstream served the read (primary when its state watermark covers it)
   const r1 = await rpc.call('eth_getBalance', [STATIC.host, { blockHash: blk.hash, requireCanonical: true }]);
   assert.ok(!r1.json.error, JSON.stringify(r1.json.error));
-  const last = methodCalls(archive, 'eth_getBalance').at(-1);
-  assert.deepEqual(last.params[1], { blockHash: lc(blk.hash), requireCanonical: true });
+  const served = [methodCalls(primary, 'eth_getBalance').at(-1), methodCalls(archive, 'eth_getBalance').at(-1)]
+    .filter(e => e && e.params[1] && typeof e.params[1] === 'object');
+  assert.ok(served.some(e => e.params[1].blockHash === lc(blk.hash) && e.params[1].requireCanonical === true),
+    'requireCanonical must reach the serving upstream verbatim');
   // numeric alias resolves to the same canonical durable entry
   primary.reset(); archive.reset();
   const r2 = await rpc.call('eth_getBalance', [STATIC.host, blk.number]);
@@ -668,17 +812,24 @@ test('EIP-1898: wire honors requireCanonical; hash-only methods reject non-hash 
     }
   }
 });
-
-test('strict delivery: primary block payload faults can never poison durable data', { timeout: 120000 }, async (t) => {
-  // anchored primary returns a VALID header with a silently truncated tx list;
-  // no client block call may be routed there at all
+test('primary payload faults: invalid data rejected to archive, durable rows stay clean', { timeout: 120000 }, async (t) => {
+  // anchored primary returns a VALID header with a silently truncated tx
+  // list: the response fails validation, the height is marked bad for the
+  // capability, and the archive supplies the complete answer — which is what
+  // lands in the durable cache.
   const w = await mkWorld();
   t.after(() => w.cleanup());
   const { primary, archive, rpc, chain } = w;
-  await settle([primary, archive]);
   const Fh = w.F();
-  const nonEmpty = chain.blocks.slice(0, Fh).find(b => b.transactions.length > 1);
-  assert.ok(nonEmpty, 'need a multi-tx block fixture');
+  let e;
+  for (let i = 0; i < 40; i++) {
+    await w.svc.inner.proxy.refresh();
+    const n = await netHealth(w);
+    if (n && n.watermarks && typeof n.watermarks.blocks.earliest === 'number') { e = n.watermarks.blocks.earliest; break; }
+  }
+  assert.equal(typeof e, 'number', 'bounded blocks watermark required');
+  const nonEmpty = chain.blocks.slice(0, Fh).find(b => b.transactions.length > 1 && unqty(b.number) >= e);
+  assert.ok(nonEmpty, 'need a multi-tx block fixture at/above proven earliest');
   const orig = primary._dispatch.bind(primary);
   primary._dispatch = (m, p) => {
     const r = orig(m, p);
@@ -692,17 +843,21 @@ test('strict delivery: primary block payload faults can never poison durable dat
   assert.equal(r1.json.result.transactions.length, nonEmpty.transactions.length, 'full tx list required');
   const r2 = await expect(t, w, 'eth_getBlockByHash', [nonEmpty.hash, true]);
   assert.equal(r2.json.result.transactions.length, nonEmpty.transactions.length);
-  const clientBlockCalls = methodCalls(primary, 'eth_getBlockByNumber')
-    .concat(methodCalls(primary, 'eth_getBlockByHash'))
-    .filter(e => e.params && e.params[1] === true);
-  assert.equal(clientBlockCalls.length, 0, 'no full-body client block call may hit primary in dual mode');
+  // a second read of the same key is a durable hit — the truncated primary
+  // payload can never have been admitted
+  primary.reset(); archive.reset();
+  const r3 = await rpc.call('eth_getBlockByNumber', [qty(h), true]);
+  assert.equal(r3.json.result.transactions.length, nonEmpty.transactions.length);
+  assert.equal(upCalls(primary, archive), 0, 'repeat must hit the durable cache');
 });
 
 test('selector fallback: first call retries unsupported spellings, learns only the working form', { timeout: 120000 }, async (t) => {
-  const w = await mkWorld();
+  // sole-authority world: selector spelling descent is exercised on the one
+  // upstream deterministically (the same code path learns per-provider)
+  const w = await mkWorld({ net: { primary: undefined }, prim: { none: true } });
   t.after(() => w.cleanup());
-  const { primary, archive, rpc, chain } = w;
-  await settle([primary, archive]);
+  const { archive, chain } = w;
+  await settle([archive]);
   const Fh = w.F();
   const blk = chain.block(Fh - 2);
 
@@ -803,7 +958,7 @@ test('uncommitted network meta disables durable reads (no stale-generation reviv
 });
 
 // --------------------------------------------------------- finality unit
-test('finality: tag failure keeps snapshot; unsupported tag uses depth; null ancestor is no reorg', async (t) => {
+test('finality: tag failure keeps snapshot; unsupported tag uses depth; null ancestor is no reorg', async () => {
   const { FinalityTracker } = require('../dist/finality.js');
   const { Logger } = require('../dist/logger.js');
   const logger = new Logger('none');

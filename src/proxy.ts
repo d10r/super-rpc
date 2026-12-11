@@ -179,6 +179,9 @@ interface NetState {
     txLists: Map<string, { height: number; hash: string; txs: string[] }>;
     // last time an upstream head observation advanced (head-age metric)
     headAt: number;
+    // last time the PRIMARY's observed head advanced — freshness gate for
+    // near-head primary log reads (a stale head cannot prove coverage)
+    primaryHeadAt: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -329,7 +332,7 @@ export class ProxyService {
             const net: NetState = {
                 cfg, primary, archive, auth, generation: 0, logEpoch: 0,
                 wms, ready: false, anchored: false, metaOk: true, metaF: 0, metaHash: '',
-                txLists: new Map(), headAt: Date.now(),
+                txLists: new Map(), headAt: Date.now(), primaryHeadAt: 0,
             };
             this.nets.set(cfg.name, net);
         }
@@ -473,6 +476,7 @@ export class ProxyService {
         if (snap) net.generation = snap.generation;
         await this.checkAnchor(net);
         await this.persistNet(net); // persist the adopted checkpoint so an immediate restart detects reorg
+        await this.pollHeads(net);
         net.ready = true;
         this.logger.info(`[${net.cfg.name}] ready: chainId=${authChainId} gen=${net.generation} l${net.logEpoch} F=${snap?.F ?? 'n/a'} mode=${snap?.mode ?? 'n/a'}`);
         await this.probeRound(net).catch(e => this.logger.warn(`[${net.cfg.name}] probe round: ${(e as Error).message}`));
@@ -571,23 +575,32 @@ export class ProxyService {
         return this.refreshing;
     }
 
+
+    // Head sampling: an upstream's head only proves coverage while the
+    // observation is fresh — the primary's own stamp gates near-head log
+    // routing so a stalled primary cannot inherit another upstream's recency.
+    private async pollHeads(net: NetState): Promise<void> {
+        for (const u of [net.auth, net.primary].filter((u, i, a): u is Upstream => !!u && a.indexOf(u) === i)) {
+            if (!u || u.quarantined) continue;
+            const [r] = await u.sendRpc([{ method: 'eth_blockNumber' }]).catch(() => [] as RpcReply[]);
+            if (r && !isRpcError(r)) {
+                const h = parseQuantityToNumber(r.result);
+                if (h !== undefined && u.head !== h) {
+                    const now = Date.now();
+                    u.head = h;
+                    net.headAt = now;
+                    if (u === net.primary) net.primaryHeadAt = now;
+                    this.metrics.setHeadAgeSeconds?.(net.cfg.name, Math.max(0, (now - net.headAt) / 1000));
+                }
+            }
+        }
+    }
     private async refreshAll(): Promise<void> {
         for (const net of this.nets.values()) {
             try {
                 await this.ensureBoot(net);
                 if (!net.ready || !net.fin) continue;
-                // heads
-                for (const u of [net.auth, net.primary]) {
-                    if (!u || u.quarantined) continue;
-                    const [r] = await u.sendRpc([{ method: 'eth_blockNumber' }]).catch(() => [] as RpcReply[]);
-                    if (r && !isRpcError(r)) {
-                        const h = parseQuantityToNumber(r.result);
-                        if (h !== undefined) {
-                            if (u.head !== h) { u.head = h; net.headAt = Date.now(); }
-                            this.metrics.setHeadAgeSeconds?.(net.cfg.name, Math.max(0, (Date.now() - net.headAt) / 1000));
-                        }
-                    }
-                }
+                await this.pollHeads(net);
                 await net.fin.refresh();
                 const snap = net.fin.snapshot;
                 if (snap) {
@@ -617,11 +630,12 @@ export class ProxyService {
                 generation: net.generation,
                 logEpoch: net.logEpoch,
                 primaryAnchored: net.anchored,
-                primaryLogsFloor: net.wms ? net.wms.primaryLogsFloor() : undefined,
-                // diagnostic only: under the strict delivery contract the
-                // primary never serves client log reads in dual mode — a
-                // finite floor reflects probe evidence, not read eligibility
-                eligibleForPrimaryLogs: false,
+                // live-gated: Infinity while the primary is unusable
+                primaryLogsFloor: this.primaryLogsFloor(net),
+                // true while verified_watermark marks SOME range
+                // primary-eligible (floor finite): anchored primary, bounded
+                // evidence and an open canary gate
+                eligibleForPrimaryLogs: this.primaryLogsFloor(net) !== Infinity,
                 finality: snap ? {
                     mode: snap.mode, depth: snap.depth, F: snap.F,
                     ageSec: Math.max(0, Math.round((Date.now() - snap.checkedAt) / 1000)),
@@ -812,13 +826,19 @@ export class ProxyService {
     private async fetchDurable(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
         height: number, hash: string, key: string, batch: Batch): Promise<RpcReply> {
         const cap = CAP_FOR[call.method] ?? 'blocks';
-        // Delivery contract: only the canonical authority may serve durable
-        // reads. Nothing else is provably complete per-query — a matching
-        // (height,hash) header does not prove the tx list, and receipts/state
-        // have no cheap completeness proof. A sole configured upstream IS
-        // the authority.
+        // Delivery contract: the canonical authority is always eligible. A
+        // validated anchored primary leads only when per-capability retention
+        // evidence covers the resolved height; its replies face the same
+        // validation path, and any error or invalid payload falls through to
+        // the archive. A sole configured upstream IS the authority.
         const dual = !!(net.primary && net.archive && net.primary !== net.archive);
-        const candidates: Upstream[] = dual ? [net.archive!] : [net.auth];
+        const F = net.fin?.snapshot?.F;
+        const candidates: Upstream[] = [];
+        if (dual && net.anchored && !net.primary!.quarantined && !net.primary!.coolingDown &&
+            F !== undefined && net.wms!.route(cap, height, F) === 'primary') {
+            candidates.push(net.primary!);
+        }
+        candidates.push(dual ? net.archive! : net.auth);
 
         let lastErr: RpcErrorShape | undefined;
         for (const up of candidates) {
@@ -849,7 +869,7 @@ export class ProxyService {
                 continue;
             }
             if (!isRpcError(reply)) {
-                const check = await this.validatePoint(net, call.method, reply.result, height, hash, v, gen);
+                const check = await this.validatePoint(net, call.method, reply.result, height, hash, v, gen, up.role !== 'primary');
                 if (check === 'ok') {
                     if (net.generation !== gen) {
                         return rpcError(ERR.UNAVAILABLE, 'finality changed during fill, retry');
@@ -863,7 +883,10 @@ export class ProxyService {
                     return reply;
                 }
                 if (check === 'bad') {
-                    net.wms!.noteFailedSpan(cap, height, height);
+                    // invalid data is negative evidence only against the
+                    // provider that produced it — an authority failure must
+                    // never move primary bounds
+                    if (up.role === 'primary') net.wms!.noteFailedSpan(cap, height, height);
                     lastErr = { code: ERR.UNAVAILABLE, message: 'invalid upstream data' };
                     continue;
                 }
@@ -877,7 +900,7 @@ export class ProxyService {
             }
             // retention evidence comes only from the provider the watermarks
             // describe — an authority failure must never move primary bounds
-            if (up.role !== 'archive') net.wms!.noteError(cap, cls, height);
+            if (up.role === 'primary') net.wms!.noteError(cap, cls, height);
             lastErr = reply.error;
         }
         return rpcError(ERR.UNAVAILABLE, lastErr?.message ?? 'no complete result available');
@@ -940,6 +963,11 @@ export class ProxyService {
         if (!reply || isRpcError(reply) || reply.result === null) return undefined;
         const blk = parseBlockRef(reply.result);
         if (!blk || blk.height !== height) return undefined;
+        // the authority's own by-number reply carries the canonical tx list —
+        // stash it so a later block/receipt validation need not buy a second
+        // authority lookup for the same block
+        const txs = blockTxHashes(reply.result);
+        if (txs) this.stashTxList(net, blk.height, blk.hash, txs);
         // only FINALIZED heights may persist: an unfinalized header committed
         // now could become stale-finalized after a tip reorg
         if (net.metaOk && F !== undefined && height <= F) {
@@ -950,7 +978,9 @@ export class ProxyService {
 
     private async resolveBlockHash(net: NetState, hash: string):
         Promise<{ kind: 'finalized' | 'canonical' | 'orphan' | 'unknown'; height?: number }> {
-        const F = net.fin?.snapshot?.F;
+        // metaOk=false -> the durable tier's generation is untrusted: nothing
+        // may classify 'finalized' for durable-path decisions
+        const F = net.metaOk ? net.fin?.snapshot?.F : undefined;
         const ns = this.pointNs(net);
         const known = net.metaOk ? await this.db.headerGet(ns, { hash }).catch(() => undefined) : undefined;
         if (known) {
@@ -1082,7 +1112,9 @@ export class ProxyService {
             const stored = await this.db.pointGet(ns, call.method, v.key).catch(() => undefined);
             if (isStoredPoint(stored) && net.generation === gen) {
                 const canon = await this.resolveBlockHash(net, stored.hash);
-                if (canon.kind === 'finalized') {
+                // generation re-checked after the async canonical resolve: a
+                // reorg mid-flight fences the stored row out of this epoch
+                if (canon.kind === 'finalized' && net.generation === gen) {
                     this.metrics.cacheRequest?.(net.cfg.name, metricMethod(call.method), 'durable', 'hit');
                     this.metrics.cacheHit?.(net.cfg.name, metricMethod(call.method));
                     this.metrics.latency?.(net.cfg.name, metricMethod(call.method), 'cache', 0);
@@ -1091,25 +1123,62 @@ export class ProxyService {
             }
         }
         // tx bodies — receipt fields, logs, input — cannot be proven complete
-        // by membership alone, so in dual mode only the authority serves them
+        // by membership alone, and the lookup arrives without a usable
+        // height: an anchored, healthy primary may act as LOCATOR only while
+        // the capability has positive retention evidence — its answer must be
+        // derived-and-verified against the canonical view BEFORE use
+        // (validateTxResult) and the resolved height must still be
+        // primary-eligible for the capability; anything unverifiable or
+        // invalid defers to the authority. A sole configured upstream IS the
+        // authority.
         const dual = !!(net.primary && net.archive && net.primary !== net.archive);
-        const candidates: Upstream[] = [dual ? net.archive! : net.auth];
+        const cap = CAP_FOR[call.method] ?? 'blocks';
+        const candidates: Upstream[] = [];
+        if (dual && net.anchored && !net.primary!.quarantined && !net.primary!.coolingDown &&
+            net.wms!.state()[cap].earliest !== undefined) {
+            candidates.push(net.primary!);
+        }
+        candidates.push(dual ? net.archive! : net.auth);
 
         const F = net.fin?.snapshot?.F;
         let nullReply: RpcReply | undefined;
+        let primaryNulled = false;
         for (const up of candidates) {
             const r = await batch.enqueue(up, { method: call.method, params: v.params });
             if (isRpcError(r)) {
                 const cls = classifyReply(r)!;
                 if (cls.terminal) return r;
+                // no resolved height exists yet — only height-free evidence
+                // (a Reth "earliest available" hint) can move bounds here
+                if (up.role === 'primary') net.wms?.noteError(cap, cls);
                 continue;
             }
-            if (r.result === null) { nullReply = r; continue; }
+            // a primary null is NEVER the verdict: silent pruning + archive
+            // failure must not become a false "tx not found" — only an
+            // authoritative null stands; the primary's still records evidence
+            if (r.result === null) {
+                if (up.role === 'primary') primaryNulled = true;
+                else nullReply ??= r;
+                continue;
+            }
             const verdict = await this.validateTxResult(net, call.method, v.txHash!, r.result);
             if (verdict === 'ok') {
                 const res = r.result as Record<string, unknown>;
                 const bh = typeof res.blockHash === 'string' ? res.blockHash.toLowerCase() : '';
                 const height = parseQuantityToNumber(res.blockNumber);
+                if (up.role === 'primary' &&
+                    !(F !== undefined && height !== undefined &&
+                      net.wms!.route(cap, height, F) === 'primary')) {
+                    // the resolved height is below this capability's proven
+                    // retention — the primary acted as locator only; the
+                    // authority must serve the body
+                    continue;
+                }
+                if (primaryNulled && up.role !== 'primary' && height !== undefined) {
+                    // primary silently lacked a tx the authority serves —
+                    // silent-prune evidence at the resolved height
+                    net.wms?.noteFailedSpan(cap, height, height);
+                }
                 if (F !== undefined && height !== undefined && height <= F && bh &&
                     net.generation === gen && net.metaOk) {
                     const value: StoredPoint = { result: r.result, height, hash: bh };
@@ -1118,14 +1187,29 @@ export class ProxyService {
                 return r;
             }
             if (verdict === 'pending') return r; // serve, never durable
+            if (verdict === 'inconclusive') {
+                // an unverifiable primary answer is never used — the authority
+                // may still resolve it; the authority's own unverifiable
+                // answer remains the best passthrough available
+                if (up.role === 'primary') continue;
+                return r;
+            }
+            // 'bad': invalid upstream data — negative evidence on primary only
+            if (up.role === 'primary') {
+                const bn = parseQuantityToNumber((r.result as Record<string, unknown>).blockNumber);
+                if (bn !== undefined) net.wms?.noteFailedSpan(cap, bn, bn);
+            }
         }
         return nullReply ?? rpcError(ERR.UNAVAILABLE, 'no upstream could serve the lookup');
     }
 
-    // 'ok': canonical finalized and membership-verified. 'pending': pending or
-    // unfinalized result — serve but never admit. 'bad': invalid upstream data.
+    // 'ok': canonical finalized and membership-verified — serve and admit.
+    // 'pending': genuinely pending or canonical-unfinalized — serve, never
+    // admit. 'inconclusive': cannot be verified at all (orphan/unknown block
+    // hash, unreachable canonical view) — a primary answer is then unusable,
+    // the authority's remains the best passthrough. 'bad': invalid data.
     private async validateTxResult(net: NetState, method: string, txHash: string, result: unknown):
-        Promise<'ok' | 'pending' | 'bad'> {
+        Promise<'ok' | 'pending' | 'inconclusive' | 'bad'> {
         if (!result || typeof result !== 'object') return 'bad';
         const o = result as Record<string, unknown>;
         // the tx's own hash field differs per method: receipts carry
@@ -1146,13 +1230,21 @@ export class ProxyService {
             if (canon.height !== undefined && canon.height !== bn) return 'bad';
             // membership + index check against the canonical tx list
             const txs = await this.canonicalTxs(net, bh, bn);
-            if (!txs) return 'pending'; // unverifiable: serve, never admit
+            if (!txs) return 'inconclusive'; // canonical view unverifiable now
             const idx = parseQuantityToNumber(o.transactionIndex);
             if (idx === undefined || txs[idx] !== txHash) return 'bad';
             return 'ok';
         }
-        return 'pending'; // orphan/unknown: passthrough semantics, never durable
+        return 'inconclusive'; // orphan/unknown: cannot verify — never durable
     }
+    private stashTxList(net: NetState, height: number, hash: string, txs: string[]): void {
+        if (net.txLists.size >= TXLIST_CACHE_MAX) {
+            const k = net.txLists.keys().next().value;
+            if (k !== undefined) net.txLists.delete(k);
+        }
+        net.txLists.set(hash, { height, hash, txs });
+    }
+
 
     private async canonicalTxs(net: NetState, hash: string, height: number): Promise<string[] | undefined> {
         const cached = net.txLists.get(hash);
@@ -1169,11 +1261,7 @@ export class ProxyService {
         if (!blk || blk.height !== height || blk.hash !== hash) return undefined;
         const txs = blockTxHashes(reply.result);
         if (!txs) return undefined;
-        if (net.txLists.size >= TXLIST_CACHE_MAX) {
-            const k = net.txLists.keys().next().value;
-            if (k !== undefined) net.txLists.delete(k);
-        }
-        net.txLists.set(hash, { height, hash, txs });
+        this.stashTxList(net, height, hash, txs);
         // the authority block reply already proved this header — persist it
         // (same gate as the BLOCK_METHODS validate path)
         const F = net.fin?.snapshot?.F;
@@ -1184,9 +1272,9 @@ export class ProxyService {
     }
 
     // -------------------------------------------------------------- validate
-
     private async validatePoint(net: NetState, method: string, result: unknown,
-        height: number, hash: string, v: NormalizedCall, gen: number): Promise<'ok' | 'bad' | 'inconclusive'> {
+        height: number, hash: string, v: NormalizedCall, gen: number,
+        fromAuthority: boolean): Promise<'ok' | 'bad' | 'inconclusive'> {
         if (DURABLE_STATE.has(method)) {
             // state results: only shape check — a wrong value can't be proven
             return typeof result === 'string' && result.startsWith('0x') ? 'ok' : 'bad';
@@ -1197,9 +1285,25 @@ export class ProxyService {
             const wantFull = (v.params[1] === true);
             const txs = blockTxList(result);
             if (!txs) return 'bad';
+            // basic element shape applies to every responder; the expensive
+            // completeness cross-check against the authority's tx list only
+            // applies to NON-authority payloads — an authority's own block is
+            // the baseline and must not fail when its by-hash view differs
             if (wantFull) {
                 if (!txs.every(t => t && typeof t === 'object' && typeof (t as Record<string, unknown>).hash === 'string')) return 'bad';
             } else if (!txs.every(t => typeof t === 'string')) return 'bad';
+            if (!fromAuthority) {
+                // completeness is proven against the authority's tx list for
+                // the SAME block — a silently truncated/reordered body is 'bad'
+                const canon = await this.canonicalTxs(net, hash, height);
+                if (!canon) return 'inconclusive';
+                if (txs.length !== canon.length) return 'bad';
+                if (!txs.every((t, i) => {
+                    const h0 = wantFull && t && typeof t === 'object'
+                        ? (t as Record<string, unknown>).hash : t;
+                    return typeof h0 === 'string' && h0.toLowerCase() === canon[i];
+                })) return 'bad';
+            }
             if (net.metaOk && net.generation === gen) {
                 // publish the proven header under the generation the REQUEST
                 // was sampled in — never a newer post-reorg epoch
@@ -1208,9 +1312,11 @@ export class ProxyService {
             return 'ok';
         }
         if (method === 'eth_getBlockReceipts') {
+            if (!Array.isArray(result)) return 'bad'; // null is not a receipt list
+            // receipts fail CLOSED for every responder — count + ordered
+            // membership against the canonical tx list, authority included
             const txs = await this.canonicalTxs(net, hash, height);
             if (!txs) return 'inconclusive';
-            if (!Array.isArray(result)) return 'bad'; // null is not a receipt list
             if (result.length !== txs.length) return 'bad';
             for (let i = 0; i < result.length; i++) {
                 const r = result[i] as Record<string, unknown>;
@@ -1275,37 +1381,93 @@ export class ProxyService {
         return {
             network: net.cfg,
             ns: () => this.logNs(net),
-            finality: () => ({ F: net.fin?.snapshot?.F ?? -1, generation: net.generation }),
+            // metaOk=false means the durable tier's generation/epoch is
+            // untrusted: report no finality so the engine keeps every read on
+            // volatile/archive routing and never stages durable coverage
+            finality: () => ({ F: net.metaOk ? (net.fin?.snapshot?.F ?? -1) : -1, generation: net.generation }),
             canonicalHashAt: (h: number) => this.canonicalHashAt(net, h),
-            resolveBlockHash: (h: string) => this.resolveBlockHash(net, h.toLowerCase()),
             resolveTag: (tag: string) => this.resolveTag(net, tag),
-            primaryFloor: () => net.wms?.primaryLogsFloor() ?? Infinity,
+            resolveBlockHash: (h: string) => this.resolveBlockHash(net, h.toLowerCase()),
+            primaryFloor: () => this.primaryLogsFloor(net),
             volatileSource: () => (net.archive ? 'archive' : 'primary'),
-            route: (_lo, _hi, exclude) => {
-                // Strict delivery contract: a non-authority upstream can never
-                // serve client log reads — watermark/canary samples cannot
-                // prove an unsampled range complete, so 'primary' is never an
-                // eligible fill role in dual mode (in the sole-provider case
-                // 'archive' maps onto the sole upstream, which IS the
-                // authority). primaryLogsFloor stays diagnostic only.
-                if (exclude !== 'archive') return mkRoute('archive');
-                // excluded the authority -> no eligible alternate remains
-                return null;
+            route: (lo, hi, exclude) => {
+                // Whole-rectangle eligibility only: under verified_watermark a
+                // finalized range goes primary exactly when the live health
+                // gate + watermark marks it fully retained (lo at/above the
+                // floor incl. safety margin, no known-bad span overlap,
+                // canary gate open, primary usable). archive_only keeps
+                // every read on the authority; historical ranges below the
+                // floor must never hit primary.
+                const eligible: LogRole = this.logsPrimaryEligible(net, lo, hi) ? 'primary' : 'archive';
+                if (exclude !== eligible) return mkRoute(eligible);
+                const alt: LogRole = eligible === 'primary' ? 'archive' : 'primary';
+                // the alternate 'primary' is offered only when the SAME whole
+                // rectangle is primary-eligible — never as an unsafe fallback
+                if (alt === 'primary' && !this.logsPrimaryEligible(net, lo, hi)) return null;
+                return mkRoute(alt);
             },
-            routeVolatile: (_lo, _hi, exclude) => {
-                const pref: LogRole = net.archive ? 'archive' : 'primary';
-                const role: LogRole = exclude === pref ? (pref === 'archive' ? 'primary' : 'archive') : pref;
-                // dual-upstream volatile logs are archive-only: the unknown or
-                // moving suffix can legally contain pruned history, so an
-                // anchored primary is never an alternate here
-                if (role === 'primary' && net.archive) return null;
-                if (role === 'primary' && !net.primary) return null;
-                if (role === 'archive' && !net.archive) return null;
-                return mkRoute(role);
+            routeVolatile: (lo, hi, exclude) => {
+                const pref = this.volatileLogsRole(net, lo, hi);
+                if (exclude !== pref) return mkRoute(pref);
+                const alt: LogRole = pref === 'primary' ? 'archive' : 'primary';
+                // symmetric rule: the alternate 'primary' must pass the same
+                // near-head eligibility — an unsafe primary is never a
+                // volatile fallback either. And in a sole-primary network
+                // 'archive' would alias the same physical upstream — the
+                // exclusion is honored by offering nothing instead.
+                if (alt === 'primary' && this.volatileLogsRole(net, lo, hi) !== 'primary') return null;
+                if (alt === 'archive' && !net.archive) return null;
+                return mkRoute(alt);
             },
             send: async (source, calls) => mkRoute(source).send(calls),
             logger: this.logger,
         };
+    }
+
+    // Preferred volatile log route. The archive is the authority baseline; an
+    // anchored, healthy primary may lead only when the bounds demonstrably
+    // sit inside the recent retained anchored suffix — strictly above the
+    // proven finalized anchor and within its own freshly observed head — and
+    // no known-bad span overlaps. Ambiguous bounds (0,0 verbatim-forward
+    // handles, unresolvable tags) stay conservative on the archive; a
+    // confidently near-head range prefers primary even under archive_only
+    // (the mode bounds historical reads only). Volatile fills never produce
+    // durable coverage, so this is a serving preference only.
+    private volatileLogsRole(net: NetState, lo: number, hi: number): LogRole {
+        const p = net.primary;
+        const dual = !!(p && net.archive && p !== net.archive);
+        if (!dual) return net.archive ? 'archive' : 'primary';
+        // archive_only bounds primary reads to HISTORICAL data only — a
+        // confidently near-head volatile range still prefers a healthy
+        // primary; unknown bounds stay on the archive
+        if (p!.quarantined || p!.coolingDown || !net.anchored) return 'archive';
+        const F = net.fin?.snapshot?.F;
+        if (F === undefined || lo <= F) return 'archive'; // not demonstrably near-head
+        if ((p!.head ?? 0) < hi) return 'archive';        // lagging: cannot serve the range
+        const headStaleMs = Math.max(60_000, 3 * (this.serverOpts.refreshIntervalMs ?? 30_000));
+        if (Date.now() - net.primaryHeadAt > headStaleMs) return 'archive';
+        if (net.wms?.state().logs.badSpans.some(s => s.hi >= lo && s.lo <= hi)) return 'archive';
+        return 'primary';
+    }
+
+    // Live-gated primary log floor: watermark evidence only applies while
+    // the primary itself is usable — a quarantined or cooling (circuit-open,
+    // rate-limited) primary reports Infinity so route() and the engine's
+    // commit gate never direct coverage to an upstream we must not query.
+    private primaryLogsFloor(net: NetState): number {
+        const p = net.primary;
+        if (!p || p === net.archive || p.quarantined || p.coolingDown || !net.anchored) return Infinity;
+        return net.wms?.primaryLogsFloor() ?? Infinity;
+    }
+
+    // Whole-rectangle primary eligibility for durable log reads: the shared
+    // health gate (anchored, non-quarantined, non-cooling primary) plus the
+    // watermark verdict for the exact [lo,hi] — floor/margin coverage and no
+    // bad-span overlap. archive_only mode always reports 'archive'.
+    private logsPrimaryEligible(net: NetState, lo: number, hi: number): boolean {
+        const p = net.primary;
+        if (!p || p === net.archive || p.quarantined || p.coolingDown || !net.anchored) return false;
+        return net.wms?.routeLogs(lo, hi) === 'primary';
     }
 
     private async resolveTag(net: NetState, tag: string): Promise<{ height: number; hash: string }> {
@@ -1378,10 +1540,18 @@ export class ProxyService {
                 if (isRpcError(pb)) return 'inconclusive';
                 if (isRpcError(pa)) {
                     const c = classifyReply(pa)!;
+                    // retention-classified evidence (incl. an explicit Reth
+                    // "earliest available" hint) narrows the floor directly
+                    net.wms?.noteError(cap, c, h);
                     return (c.kind === 'history_unavailable' || c.kind === 'state_pruned') ? 'fail' : 'inconclusive';
                 }
-                const ra = parseBlockRef(pa.result), rb = parseBlockRef(pb.result);
-                if (!ra || !rb || ra.height !== h || rb.height !== h) return 'inconclusive';
+                const rb = parseBlockRef(pb.result);
+                if (!rb || rb.height !== h) return 'inconclusive';
+                // a silent null primary against a proven archive block is
+                // negative evidence (silent pruning), not an empty sample
+                if (pa.result === null) return 'fail';
+                const ra = parseBlockRef(pa.result);
+                if (!ra || ra.height !== h) return 'inconclusive';
                 return ra.hash === rb.hash ? 'pass' : 'fail';
             }
             if (cap === 'logs') {
@@ -1390,9 +1560,15 @@ export class ProxyService {
                 if (isRpcError(b[0])) return 'inconclusive';
                 if (isRpcError(a[0])) {
                     const c = classifyReply(a[0])!;
+                    net.wms?.noteError(cap, c, h);
                     return (c.kind === 'history_unavailable' || c.kind === 'state_pruned') ? 'fail' : 'inconclusive';
                 }
-                if (!Array.isArray(a[0].result) || !Array.isArray(b[0].result)) return 'inconclusive';
+                if (!Array.isArray(b[0].result)) return 'inconclusive';
+                if (!Array.isArray(a[0].result)) {
+                    // non-array primary (e.g. silent null) against a proven
+                    // non-empty archive set is negative evidence
+                    return (b[0].result as unknown[]).length > 0 ? 'fail' : 'inconclusive';
+                }
                 // equal non-empty results prove retention; []==[] could be
                 // silent pruning on both sides, so it is not evidence
                 if (canonLogs(a[0].result) !== canonLogs(b[0].result)) return 'fail';
@@ -1419,6 +1595,7 @@ export class ProxyService {
                         net.wms!.markUnsupported('receipts');
                         return 'inconclusive';
                     }
+                    net.wms?.noteError(cap, c, h);
                     return (c.kind === 'history_unavailable' || c.kind === 'state_pruned') ? 'fail' : 'inconclusive';
                 }
                 return receiptsMatch(a.result, txs, b.result) ? 'pass' : 'fail';
@@ -1433,7 +1610,13 @@ export class ProxyService {
             if (isRpcError(c[0])) return 'inconclusive';
             if (isRpcError(a[0])) {
                 const cls = classifyReply(a[0])!;
+                net.wms?.noteError(cap, cls, h);
                 return (cls.kind === 'state_pruned' || cls.kind === 'history_unavailable') ? 'fail' : 'inconclusive';
+            }
+            if (a[0].result === null) {
+                // silent null state on primary vs a proven archive value is
+                // negative evidence; an empty ('0x0') archive value is not
+                return (typeof c[0].result === 'string' && c[0].result !== '0x0') ? 'fail' : 'inconclusive';
             }
             if (a[0].result === '0x0' && c[0].result === '0x0') return 'inconclusive'; // don't trust double-zero
             return a[0].result === c[0].result ? 'pass' : 'fail';
@@ -1458,10 +1641,18 @@ export class ProxyService {
             const call = { method: 'eth_getLogs', params: [{ fromBlock: hex, toBlock: hex }] };
             const [la, lb] = await Promise.all([primary.sendRpc([call]), archive.sendRpc([call])]);
             if (isRpcError(lb[0])) return { height: h, verdict: 'inconclusive' };
-            if (isRpcError(la[0])) return { height: h, verdict: 'fail' };
-            if (!Array.isArray(la[0].result) || !Array.isArray(lb[0].result)) return { height: h, verdict: 'fail' };
-            // an empty archive result carries no evidence — require nonempty
-            if ((lb[0].result as unknown[]).length === 0) return { height: h, verdict: 'inconclusive' };
+            if (isRpcError(la[0])) {
+                // a retention-classified canary failure also narrows the floor
+                net.wms?.noteError('logs', classifyReply(la[0])!, h);
+                return { height: h, verdict: 'fail' };
+            }
+            // an empty or malformed ARCHIVE result carries no evidence — a
+            // malformed/null primary answer is only a contradiction once the
+            // archive actually proved content at this height
+            if (!Array.isArray(lb[0].result) || (lb[0].result as unknown[]).length === 0) {
+                return { height: h, verdict: 'inconclusive' };
+            }
+            if (!Array.isArray(la[0].result)) return { height: h, verdict: 'fail' };
             if (canonLogs(la[0].result) !== canonLogs(lb[0].result)) return { height: h, verdict: 'fail' };
 
             // receipt tx-set check on primary (bulk if supported, else a

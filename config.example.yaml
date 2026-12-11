@@ -22,9 +22,9 @@ networks:
     fallback: "https://base-mainnet.arpc.x.superfluid.dev"
     # bucketWidth: 2000                  # log coverage bucket width in blocks
     # finalityBlocks: 64                 # override built-in confirmation depth
-    # primaryLogsMode: "verified_watermark"  # or "archive_only"
+    # primaryLogsMode: "verified_watermark"  # or "archive_only" for primaries with known-unsafe historical logs
     # primaryLogsFromBlock: 0            # extra lower bound for primary log reads
-    # primaryLogsSafetyMargin: 10000     # blocks above earliestLogsBlock before primary serves logs
+    # primaryLogsSafetyMargin: 10000     # blocks above the verified log floor before primary serves logs
     # genesisBlock: 0                    # first valid chain height if not zero
 
   - name: "optimism-sepolia"

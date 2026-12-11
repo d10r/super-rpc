@@ -45,20 +45,25 @@ networks:
     fallback: "https://..."     # archive upstream
     # bucketWidth: 2000
     # finalityBlocks: 64                # confirmation-depth override
-    # primaryLogsMode: "verified_watermark"  # or "archive_only"
+    # primaryLogsMode: "verified_watermark"  # or "archive_only" for known-unsafe historical logs
     # primaryLogsFromBlock: 0
-    # primaryLogsSafetyMargin: 10000
+    # primaryLogsSafetyMargin: 10000     # blocks above the verified log floor
     # genesisBlock: 0
 ```
 
 `primary` and `fallback` keep their meaning when both are present; at least
 one is required. A sole upstream serves all traffic; identical URLs are
-deduplicated. `primaryLogsMode` selects the dual-provider log-verification
-policy (`verified_watermark` default runs retention probes/canaries as
-diagnostics; `archive_only` skips trusting the primary's log-retention model
-entirely). Client log reads are always served by the canonical archive in
-dual-upstream mode — samples can never prove an unsampled range complete —
-and the mode is ignored for sole-upstream networks.
+deduplicated. In dual-upstream mode finalized reads are served primary-first
+when the primary is anchored to the canonical finalized snapshot, healthy and
+has retention evidence at the resolved height, with validated fallback to the
+archive. This assumes an honest self-hosted primary whose pruning is
+monotonic and reported correctly. `primaryLogsMode` selects the dual-provider
+log policy: `verified_watermark` (default) lets retention probes/canaries
+admit client log reads whose whole range sits above the verified floor;
+`archive_only` keeps historical client log reads on the canonical archive
+for primaries with known-unsafe historical logs, while near-head volatile
+reads within the primary's fresh head coverage still prefer the healthy
+anchored primary. The mode is ignored for sole-upstream networks.
 
 Upstream URLs may embed API keys in userinfo, path or query; those fragments
 are redacted from logs, `/health` and client-facing error responses.

@@ -302,13 +302,43 @@ export class LogsService implements LogsHandler {
         return p;
     }
 
-    private async forwardVerbatim(call: RpcCall, ctx: LogsContext): Promise<RpcReply> {
-        try {
-            const replies = await ctx.send(ctx.volatileSource(), [call]);
-            return replies[0] ?? rpcError(-32603, 'empty upstream response');
-        } catch {
-            return rpcError(-32603, 'upstream unreachable');
+    private async forwardVerbatim(
+        call: RpcCall,
+        ctx: LogsContext,
+        bounds?: { lo: number; hi: number },
+    ): Promise<RpcReply> {
+        // Passthrough still honors the volatile routing contract —
+        // routeVolatile is the verbatim-forward handle: a direct send() could
+        // pick an upstream the policy forbids for unverifiable reads. Known
+        // [h,h] bounds (canonical near-head blockHash) let routing apply the
+        // near-head preference; unknown bounds pass (0,0). One alternate-route
+        // retry on transport/envelope failure or a retryable provider error;
+        // the reply is exact and never cached.
+        const lo = bounds?.lo ?? 0;
+        const hi = bounds?.hi ?? 0;
+        let exclude: LogRole | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const route = ctx.routeVolatile(lo, hi, exclude);
+            if (!route) break;
+            let reply: RpcReply;
+            try {
+                const replies = await route.send([call]);
+                reply = replies[0] ?? rpcError(-32603, 'empty upstream response');
+            } catch {
+                exclude = route.role; // dead route: try the alternate once
+                continue;
+            }
+            if (
+                attempt === 0 &&
+                isRpcError(reply) &&
+                TRANSIENT[classifyRpcError(reply.error).kind]
+            ) {
+                exclude = route.role;
+                continue;
+            }
+            return reply;
         }
+        return rpcError(-32603, 'upstream unreachable');
     }
 
     /**
@@ -351,7 +381,13 @@ export class LogsService implements LogsHandler {
         const res = await ctx.resolveBlockHash(pf.blockHash!);
         if (res.kind !== 'finalized' || res.height === undefined) {
             // Orphan/unknown/unfinalized: preserve authority hash semantics.
-            return this.forwardVerbatim(call, ctx);
+            // A resolved height still narrows routing to the real [h,h] so the
+            // near-head volatile preference applies to canonical-but-unfinal-
+            // ized blocks instead of always landing on the (0,0) archive route.
+            const bounds = res.kind === 'canonical' && res.height !== undefined
+                ? { lo: res.height, hi: res.height }
+                : undefined;
+            return this.forwardVerbatim(call, ctx, bounds);
         }
         const height = res.height;
         const cells = this.requestCells(pf);
@@ -363,6 +399,14 @@ export class LogsService implements LogsHandler {
         // means staged rows belong to a revoked view — retry once, then fail.
         for (let attempt = 0; attempt < 2; attempt++) {
             const state = this.newState(ctx);
+            if (height > state.F) {
+                // resolveBlockHash may call a hash 'finalized' while the live
+                // finality snapshot is untrusted (metaOk gate forces F=-1) or
+                // mid-transition. No durable reads/commits — re-sample once,
+                // then fall back to exact passthrough.
+                if (attempt === 0) continue;
+                return this.forwardVerbatim(call, ctx);
+            }
             const bucket = bucketOf(height, state.width);
             const { coverage, logs } = await this.db.logsRead(state.ns, bucket, {
                 cells: readKeysFor(cells),
@@ -901,13 +945,18 @@ export class LogsService implements LogsHandler {
             return;
         }
         result.rows.push(...rows);
-        // Durable writes are an archive-authority claim: a dual-mode primary
-        // fill can omit or fabricate log content and watermark samples cannot
-        // prove this query's completeness, so primary rows are served for this
-        // response only (after the canonical-pointer check above) and never
-        // committed — neither coverage nor rows.
-        if (task.cells.length === 0 || route.role !== 'archive') return;
+        // Durable coverage claims exact proven completeness of the task
+        // rectangle. Archive is authoritative anywhere; an honest primary may
+        // publish only when the caller's verified watermark floor shows this
+        // task's whole range is primary-eligible — below the floor the primary
+        // may legally serve pruned/truncated data, so those rows stay
+        // response-only. Volatile fills (cells === 0) never commit.
+        if (task.cells.length === 0) return;
+        if (route.role !== 'archive' && task.lo < ctx.primaryFloor()) return;
         if (this.stale(state)) return; // revoked epoch: old-ns commit is useless
+        // Finality may have rolled back or gone untrusted mid-flight without a
+        // generation flip: never write durable data the live F doesn't cover.
+        if (task.hi > state.ctx.finality().F) return;
         const coverage: Coverage[] = task.cells.map(c => ({
             address: c.address,
             topic0: c.topic0,

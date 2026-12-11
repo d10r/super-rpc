@@ -79,16 +79,21 @@ test('volatile reads are namespaced per network (no cross-net head leak)', async
     t.after(() => p.close());
     await p.ready();
 
+    // bootstrap head polls are control traffic — baseline counts after ready
+    // so the assertions pin client-serving behavior, not wiring details
+    const b1 = u1.counts.eth_blockNumber, b2 = u2.counts.eth_blockNumber;
     const r1 = await p.handle('n1', { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber' });
     const r2 = await p.handle('n2', { jsonrpc: '2.0', id: 2, method: 'eth_blockNumber' });
     assert.equal(r1.result, '0x100', 'n1 head must come from n1 upstream');
     assert.equal(r2.result, '0x200', 'n2 head must NOT reuse n1 cached head');
+    assert.equal(u1.counts.eth_blockNumber, b1 + 1, 'first n1 read is a client miss');
+    assert.equal(u2.counts.eth_blockNumber, b2 + 1, 'first n2 read is a client miss');
 
     // a second call hits the per-net volatile cache, not the upstream again
     const r1b = await p.handle('n1', { jsonrpc: '2.0', id: 3, method: 'eth_blockNumber' });
     assert.equal(r1b.result, '0x100');
-    assert.equal(u1.counts.eth_blockNumber, 1, 'n1 blockNumber served from volatile cache');
-    assert.equal(u2.counts.eth_blockNumber, 1);
+    assert.equal(u1.counts.eth_blockNumber, b1 + 1, 'n1 blockNumber served from volatile cache');
+    assert.equal(u2.counts.eth_blockNumber, b2 + 1);
 });
 
 test('eth_gasPrice goes through the volatile tier and is cached per net', async (t) => {

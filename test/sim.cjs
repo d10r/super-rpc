@@ -8,9 +8,13 @@
 // (silent-pruned logs, explicit state pruning, metered archive) and compares
 // every response to an independent oracle.
 //
-// Phases: cold backfill -> middleware restart (SQLite kept) -> warm replay with
-// fresh simulated graph state, jittered ranges, reordered + regrouped address
-// stars -> extension with genuinely new cells and a near-head reorg.
+// Phases: same-seed archive_only cold baseline -> cold backfill -> middleware
+// restart (SQLite kept) -> warm replay with fresh simulated graph state,
+// jittered ranges, reordered + regrouped address stars -> extension with
+// genuinely new cells and a near-head reorg. The baseline replays the
+// identical cold request stream while the primary reports every finalized
+// capability pruned (all-finalized archive control), isolating the archive
+// spend delta of restored primary-first routing.
 // Hit attribution: phase-scoped stats plus upstream element deltas per request
 // (startup probes quiesce before each measured phase). The real
 // rpc_cache_requests_total metric is scraped per phase when exposed.
@@ -198,6 +202,8 @@ class SimNode {
     this.receiptsMode = null;
     this.order = 0;
     this.seen = this.startBlock - 1;
+    this.sentLogs = new Map();               // client-issued eth_getLogs filter fingerprints
+    this.servedCaps = {};                    // cap -> finalized client calls that touched ups[0] (primary)
     this._initFilters();
   }
   _initFilters() {
@@ -214,9 +220,21 @@ class SimNode {
   }
   _upCalls() { return this.ups.reduce((t, u) => t + u.calls, 0); }
   async call(method, params = [], cls = 'na', id) {
-    const before = this._upCalls();
+    if (method === 'eth_getLogs' && params[0] && !params[0].blockHash) {
+      this.sentLogs.set(logFp(params[0]), (this.sentLogs.get(logFp(params[0])) || 0) + 1);
+    }
+    const before = this.ups.map((u) => u.calls);
     const r = await this.rpc.call(method, params, id);
-    const fetched = this._upCalls() - before;
+    const fetched = this.ups.reduce((t, u, i) => t + (u.calls - before[i]), 0);
+    // finalized-primary attribution: count a client read as primary-served
+    // only when its own resolved height is finalized and the primary's
+    // element counter moved while it was in flight — probes and volatile
+    // reads cannot inflate this
+    const cap = CAP_FOR[method];
+    const h = callHeight(this.oracle.chain, this.oracle, method, params);
+    if (cap && h !== null && h <= this.oracle.chain.finalizedHeight() && this.ups[0].calls > before[0]) {
+      this.servedCaps[cap] = (this.servedCaps[cap] || 0) + 1;
+    }
     this.stats.req({ cls, method, fetched, latencyMs: r.latencyMs });
     const v = verify(method, params, r, this.oracle, method);
     if (!v.ok) this.stats.mismatch.push(v.why);
@@ -403,16 +421,72 @@ async function scrapeCacheMetrics(port) {
     return out;
   } catch { return null; }
 }
-const belowFloorLogCalls = (up, floor) => up.log.filter(e => {
+// Count below-floor eth_getLogs on `up` that match an address/topic
+// fingerprint the simulated client actually issued — background
+// probes/canaries are not client calls and must not pollute the zero gate.
+// Bounds may legitimately be clipped upstream, so only the filter's
+// address set and topic0 set identify a client call.
+const logFp = (p) => {
+  const addrs = (Array.isArray(p.address) ? p.address : p.address ? [p.address] : []).map(lc).sort().join(',');
+  const t0s = (Array.isArray(p.topics?.[0]) ? p.topics[0] : []).map(lc).sort().join(',');
+  return `${addrs}|${t0s}`;
+};
+const belowFloorClientLogCalls = (up, floor, sentLogs) => up.log.filter(e => {
   if (e.method !== 'eth_getLogs' || !e.params?.[0] || e.params[0].blockHash) return false;
+  if (!sentLogs.has(logFp(e.params[0]))) return false;
   const p = e.params[0];
   const hi = p.toBlock !== undefined ? (typeof p.toBlock === 'string' && isNaN(parseInt(p.toBlock)) ? Infinity : unqty(p.toBlock)) : Infinity;
   const lo = p.fromBlock !== undefined ? unqty(p.fromBlock) : 0;
   return lo < floor || hi < floor;
 }).length;
 
+// Capability of a client method; selHeight resolves the height a client
+// call's selector pins against the authoritative chain view. Returns null
+// only when the call carries no resolvable height (unknown hash/tx) — tags
+// resolve to a real height and simply land above or below finality.
+const CAP_FOR = {
+  eth_getBlockByNumber: 'blocks', eth_getBlockByHash: 'blocks',
+  eth_getBlockReceipts: 'receipts', eth_getTransactionReceipt: 'receipts', eth_getTransactionByHash: 'receipts',
+  eth_call: 'state', eth_getCode: 'state', eth_getStorageAt: 'state', eth_getBalance: 'state',
+  eth_getLogs: 'logs',
+};
+function selHeight(chain, sel) {
+  if (sel === undefined || sel === null || sel === 'latest' || sel === 'pending' || sel === 'safe') return chain.head;
+  if (sel === 'earliest') return chain.genesis;
+  if (sel === 'finalized') return chain.finalizedHeight();
+  if (typeof sel === 'object') {
+    if (sel.blockHash) { const b = chain.blockByHash(sel.blockHash); return b ? unqty(b.number) : null; }
+    if (sel.blockNumber !== undefined) return unqty(sel.blockNumber);
+    return null;
+  }
+  if (typeof sel === 'string' && sel.startsWith('0x') && sel.length === 66) {
+    const b = chain.blockByHash(sel); return b ? unqty(b.number) : null;
+  }
+  const n = unqty(sel); return Number.isNaN(n) ? null : n;
+}
+function callHeight(chain, oracle, method, params) {
+  const p = params || [];
+  switch (method) {
+    case 'eth_getBlockByNumber': return selHeight(chain, p[0]);
+    case 'eth_getBlockByHash': return selHeight(chain, p[0]);
+    case 'eth_getBlockReceipts': return selHeight(chain, p[0]);
+    case 'eth_getTransactionReceipt':
+    case 'eth_getTransactionByHash': {
+      const rc = oracle.txReceipt(p[0]); return rc ? unqty(rc.blockNumber) : null;
+    }
+    case 'eth_call': case 'eth_getCode': case 'eth_getBalance': return selHeight(chain, p[1]);
+    case 'eth_getStorageAt': return selHeight(chain, p[2]);
+    case 'eth_getLogs': {
+      const f = p[0] || {};
+      if (f.blockHash) return selHeight(chain, f.blockHash);
+      return selHeight(chain, f.toBlock);
+    }
+    default: return null;
+  }
+}
+
 // ---------- top-level ----------
-async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = false, thresholds = { overall: 0.95, log: 0.99, minOverall: 30, minLog: 10 } } = {}) {
+async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = false, thresholds = { overall: 0.95, log: 0.99, minOverall: 30, minLog: 10, archiveSpendRatio: 0.85 } } = {}) {
   const { chain, dyn } = buildChain(seed, blocks);
   const oracle = new Oracle(chain);
   const log = (...a) => { if (!quiet) console.log(...a); };
@@ -431,31 +505,89 @@ async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = 
       name: 'sim', primary: primary.url, fallback: archive.url,
       bucketWidth: W, finalityBlocks: finality, genesisBlock: 0,
       primaryLogsMode: 'verified_watermark', primaryLogsSafetyMargin: 16,
+      // no mid-phase canary rechecks: in-phase primary log entries are then
+      // attributable to client reads alone (below-floor accounting)
+      primaryLogsCanaryRecheckMs: 3600000, primaryLogsCanaryValidMs: 3600000,
     }],
   };
   const F1 = () => Math.max(0, chain.head - finality);
+  const phases = {};
+  const mismatches = [];
+  const snapUp = () => ({
+    primary: primary.calls, archive: archive.calls,
+    primaryByMethod: Object.fromEntries(primary.byMethod),
+    archiveByMethod: Object.fromEntries(archive.byMethod),
+  });
+  const coldWorkload = async (node, sweep) => {
+    await node.backfill(0, F1(), { size0: 16, cap: 96 });
+    await node.wideSweep(0, F1());             // provisions regrouped warm cells legitimately
+    // deterministic oracle-verified finalized log sweeps strictly inside the
+    // primary-eligible zone — identical bounds in both phases
+    if (sweep) await node.getLogsRange(sweep.lo, sweep.hi, () => 'log');
+    await node.ingest();
+  };
+  // Drive the long-cadence refresh until the canary-gated primary log floor
+  // is finite, then fix a finalized sweep range that is primary-eligible by
+  // construction (lo >= primaryLogsFloor). Returns null if the gate never
+  // opens — the caps gate then reports it.
+  const sweepRange = async (svc, cap = 40) => {
+    for (let i = 0; i < cap; i++) {
+      const h = (await svc.health())?.networks?.sim;
+      const f = h?.primaryLogsFloor;
+      if (Number.isFinite(f) && f <= F1()) return { lo: f, hi: F1() };
+      await svc.inner?.proxy?.refresh?.().catch(() => {});
+      await settle([primary, archive], { quietMs: 60, stablePolls: 1, timeout: 1500 });
+    }
+    return null;
+  };
+
+  // ---- phase 1: cold ----
   const svc1 = await startService(cfg);
   const dbPath = svc1.dbPath;
   cfg.server.dbPath = dbPath; // preserve SQLite across restart
   const rpc = new Rpc(svc1.url, 'sim');
-
-  const phases = {};
-  const mismatches = [];
-
-  // ---- phase 1: cold ----
   await settle([primary, archive]);
   const m0 = await scrapeCacheMetrics(metricsPort);
   const stCold = new Stats();
   const node1 = new SimNode(rpc, oracle, [primary, archive], { jitterSeed: 1, stats: stCold });
   await node1.adapterInit();
+  const sweep = await sweepRange(svc1);        // probe rounds land before reset
   primary.reset(); archive.reset();            // startup probes excluded
-  await node1.backfill(0, F1(), { size0: 16, cap: 96 });
-  await node1.wideSweep(0, F1());              // provisions regrouped warm cells legitimately
-  await node1.ingest();
-  const coldBelowFloor = belowFloorLogCalls(primary, Lf);
-  phases.cold = { stats: stCold, up: { primary: primary.calls, archive: archive.calls }, belowFloorPrimary: coldBelowFloor, metrics: diffMetrics(m0, await scrapeCacheMetrics(metricsPort)) };
+  await coldWorkload(node1, sweep);
+  const coldBelowFloor = belowFloorClientLogCalls(primary, Lf, node1.sentLogs);
+  // verified-primary exercise: under the honest-pruning model the anchored
+  // primary must actually serve eligible finalized client reads of every
+  // capability (per-request upstream attribution — probes cannot inflate)
+  const coldPrimaryCaps = node1.servedCaps;
+  phases.cold = { stats: stCold, up: snapUp(), belowFloorPrimary: coldBelowFloor, metrics: diffMetrics(m0, await scrapeCacheMetrics(metricsPort)) };
   mismatches.push(...stCold.mismatch);
   const dbBytesAfterCold = dbBytes(dbPath);
+
+  // ---- phase 0: all-finalized archive control, identical cold request stream ----
+  // The same shared primary reports every finalized capability pruned
+  // (explicit errors below F1); heights >= F1 — the anchor itself and all
+  // volatile near-head traffic — stay servable, so baseline differs from
+  // cold only in finalized/archive routing. archive_only additionally keeps
+  // historical client logs off the primary entirely.
+  const cfgBase = JSON.parse(JSON.stringify(cfg));
+  cfgBase.server.port = await freePort();
+  delete cfgBase.server.dbPath;                // fresh SQLite — must not reuse cold's cache
+  cfgBase.server.metricsPort = 0;
+  cfgBase.networks[0].primaryLogsMode = 'archive_only';
+  const savedFloors = { ...primary.floors };
+  primary.floors.blocks = primary.floors.receipts = primary.floors.state = F1();
+  const svc0 = await startService(cfgBase);
+  await settle([primary, archive]);
+  const stBase = new Stats();
+  const node0 = new SimNode(new Rpc(svc0.url, 'sim'), oracle, [primary, archive], { jitterSeed: 1, stats: stBase });
+  await node0.adapterInit();
+  primary.reset(); archive.reset();            // startup probes excluded
+  await coldWorkload(node0, sweep);            // same bounds -> identical stream
+  const coldBaselineCaps = node0.servedCaps;
+  phases.baseline = { stats: stBase, up: snapUp(), belowFloorPrimary: belowFloorClientLogCalls(primary, Lf, node0.sentLogs), metrics: null };
+  mismatches.push(...stBase.mismatch);
+  await svc0.stop();
+  primary.floors = savedFloors;                // restore honest-pruning profile
 
   // ---- restart middleware (SQLite kept) ----
   await svc1.stop();
@@ -473,7 +605,7 @@ async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = 
   await node2.adapterInit();
   await node2.backfill(0, F1(), { size0: 24, cap: 72 });
   await node2.ingest();
-  phases.warm = { stats: stWarm, up: { primary: primary.calls, archive: archive.calls }, belowFloorPrimary: belowFloorLogCalls(primary, Lf), metrics: diffMetrics(m1, await scrapeCacheMetrics(metricsPort)) };
+  phases.warm = { stats: stWarm, up: snapUp(), belowFloorPrimary: belowFloorClientLogCalls(primary, Lf, node2.sentLogs), metrics: diffMetrics(m1, await scrapeCacheMetrics(metricsPort)) };
   mismatches.push(...stWarm.mismatch);
   const prevF = F1();
 
@@ -505,7 +637,7 @@ async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = 
   });
   node3.seen = before - 4;
   await node3.ingest();
-  phases.extend = { stats: stNew, up: { primary: primary.calls, archive: archive.calls }, belowFloorPrimary: belowFloorLogCalls(primary, Lf), metrics: diffMetrics(m2, await scrapeCacheMetrics(metricsPort)) };
+  phases.extend = { stats: stNew, up: snapUp(), belowFloorPrimary: belowFloorClientLogCalls(primary, Lf, node3.sentLogs), metrics: diffMetrics(m2, await scrapeCacheMetrics(metricsPort)) };
   mismatches.push(...stNew.mismatch);
 
   // ---- poisoned-coverage check: re-query cells that primary silently pruned
@@ -536,6 +668,9 @@ async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = 
     }])),
     thresholds,
     poison,
+    coldPrimaryCaps,
+    coldBaselineCaps,
+    archiveSpend: null,
     warmOverall: null,
     thresholdFails: [],
   };
@@ -558,13 +693,32 @@ async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = 
     summary.thresholdFails.push(`warm log coverage ${(wl.hit / wl.n).toFixed(3)} <= ${thresholds.log} (${wl.hit}/${wl.n})`);
   }
   if (poison.bad > 0) summary.thresholdFails.push(`poisoned coverage: ${poison.bad}/${poison.checked} checks wrong`);
+  // routing gates: zero below-floor client log calls on primary in every
+  // phase (a watermark fence must precede any eligible primary fill);
+  // cold sync must exercise verified-primary reads of every capability;
+  // archive spend must drop significantly vs the archive_only baseline.
+  for (const [name, p] of Object.entries(phases)) {
+    if (p.belowFloorPrimary > 0) {
+      summary.thresholdFails.push(`phase ${name}: ${p.belowFloorPrimary} below-floor eth_getLogs reached primary`);
+    }
+  }
+  for (const cap of ['blocks', 'receipts', 'state', 'logs']) {
+    if (!(coldPrimaryCaps[cap] > 0)) summary.thresholdFails.push(`cold: primary served no finalized client ${cap} reads`);
+  }
+  const archBase = phases.baseline.up.archive;
+  const archCold = phases.cold.up.archive;
+  summary.archiveSpend = { baseline: archBase, verified: archCold, ratio: archBase ? archCold / archBase : null };
+  if (summary.archiveSpend.ratio === null || summary.archiveSpend.ratio > thresholds.archiveSpendRatio) {
+    summary.thresholdFails.push(`archive spend ratio ${summary.archiveSpend.ratio?.toFixed(3)} > ${thresholds.archiveSpendRatio} (${archCold}/${archBase})`);
+  }
 
   log('--- sim report ---');
   log(`mismatches=${mismatches.length} thresholdFails=${summary.thresholdFails.length}`);
   for (const m of mismatches.slice(0, 10)) log('  MISMATCH', m);
   for (const f of summary.thresholdFails) log('  THRESHOLD', f);
   for (const [name, p] of Object.entries(summary.phases)) {
-    log(`phase ${name}: requests=${p.requests} primary=${p.up.primary} archive=${p.up.archive} belowFloorPrimary=${p.belowFloorPrimary}`);
+    log(`phase ${name}: requests=${p.requests} primary=${p.up.primary} archive=${p.up.archive} belowFloorPrimary=${p.belowFloorPrimary}` +
+      ` primaryByMethod=${JSON.stringify(p.up.primaryByMethod)}`);
     for (const [c, b] of Object.entries(p.buckets)) log(`   ${c}: n=${b.n} zero-fetch=${b.hit} upstreamElems=${b.fetched}`);
     log(`   ratios: point=${p.ratios.point?.toFixed(3)} log=${p.ratios.log?.toFixed(3)} newcell=${p.ratios.newcell?.toFixed(3)} latP50=${p.latP50}ms latP99=${p.latP99}ms`);
     if (p.metrics) log(`   metrics rpc_cache_requests_total: ${JSON.stringify(p.metrics)}`);
@@ -572,6 +726,8 @@ async function runSim({ seed = 42, blocks = 240, W = 64, finality = 24, quiet = 
   log(`dbBytes=${summary.dbBytes} (after cold ${dbBytesAfterCold})`);
   log(`warm overall: ${summary.warmOverall.hit}/${summary.warmOverall.n} = ${summary.warmOverall.rate.toFixed(3)} (threshold >${thresholds.overall})`);
   log(`poisoned coverage: ${poison.bad}/${poison.checked} checks wrong`);
+  log(`cold primary caps: ${JSON.stringify(coldPrimaryCaps)} (baseline ${JSON.stringify(coldBaselineCaps)})`);
+  log(`archive spend: baseline=${archBase} verified=${archCold} ratio=${summary.archiveSpend.ratio?.toFixed(3)} (threshold <=${thresholds.archiveSpendRatio})`);
   await svc2.stop();
   primary.close(); archive.close();
   return summary;

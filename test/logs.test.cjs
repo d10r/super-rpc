@@ -594,20 +594,85 @@ test('blockHash: finalized canonical -> coverage at [h,h], hash fetch, later hit
     assert.deepEqual(rep3.result, []);
 });
 
-test('blockHash: orphan/unknown forward verbatim', async () => {
+test('blockHash: orphan/unknown forward verbatim on the (0,0) authority route', async () => {
     const db = new FakeDb();
     const send = upstream(async () => ok([]));
+    const bounds = [];
     const { ctx } = mkCtx({
         F: 5000, archiveSend: send,
         resolveBlockHash: async () => ({ kind: 'orphan', height: 100 }),
     });
+    const origRV = ctx.routeVolatile;
+    ctx.routeVolatile = (lo, hi, exclude) => {
+        bounds.push({ lo, hi });
+        return origRV(lo, hi, exclude);
+    };
     const svc = new LogsService(db);
     const rep = await svc.execute(call({ blockHash: bhash(100), topics: [topic(7)] }), ctx);
     assert.deepEqual(rep.result, []);
     assert.equal(send.seen.length, 1);
+    // Orphan with a known height still keeps authority semantics: no near-head
+    // bounds leak to volatile routing, the archive authority handles it.
+    assert.deepEqual(bounds, [{ lo: 0, hi: 0 }]);
     assert.equal(send.seen[0].params[0].blockHash, bhash(100));
     assert.equal(db.puts, 0); // no durable coverage
 });
+
+test('blockHash: canonical near-head routes via volatile [h,h] eligibility', async () => {
+    const db = new FakeDb();
+    // Canonical-but-unfinalized: hash semantics preserved verbatim, but the
+    // route resolves over the real [h,h] so near-head primary preference
+    // applies instead of the (0,0) archive default.
+    const bounds = [];
+    const prim = upstream(async () => ok([{ marker: 'near-head' }]));
+    const { ctx } = mkCtx({
+        F: 100, volatileSource: 'archive',
+        resolveBlockHash: async () => ({ kind: 'canonical', height: 150 }),
+    });
+    ctx.routeVolatile = (lo, hi, exclude) => {
+        bounds.push({ lo, hi, exclude });
+        return { role: 'primary', send: prim };
+    };
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ blockHash: bhash(150), topics: [topic(7)] }), ctx);
+    assert.deepEqual(rep.result, [{ marker: 'near-head' }]);
+    assert.deepEqual(bounds, [{ lo: 150, hi: 150, exclude: undefined }]);
+    assert.equal(prim.seen[0].params[0].blockHash, bhash(150));
+    assert.equal(db.puts, 0); // never cached
+    // A retryable error on the preferred route retries the alternate once.
+    const flaky = upstream(async () => ({ error: { code: -32000, message: 'timeout' } }));
+    const okAlt = upstream(async () => ok(['alt']));
+    const { ctx: ctx2 } = mkCtx({
+        F: 100, volatileSource: 'archive',
+        resolveBlockHash: async () => ({ kind: 'canonical', height: 150 }),
+    });
+    ctx2.routeVolatile = (lo, hi, exclude) =>
+        exclude === 'primary' ? { role: 'archive', send: okAlt } : { role: 'primary', send: flaky };
+    const rep2 = await svc.execute(call({ blockHash: bhash(150) }), ctx2);
+    assert.deepEqual(rep2.result, ['alt']);
+    assert.equal(flaky.seen.length, 1);
+    assert.equal(okAlt.seen.length, 1);
+});
+
+test('blockHash: finalized hash but untrusted finality snapshot -> passthrough, no durable ops', async () => {
+    const db = new FakeDb();
+    // resolveBlockHash says 'finalized' but metaOk=false forces F=-1: the
+    // engine must not read or commit durable data during the transition.
+    const send = upstream(async () => ok(['verbatim']));
+    const { ctx } = mkCtx({
+        F: -1, archiveSend: send,
+        resolveBlockHash: async () => ({ kind: 'finalized', height: 50 }),
+    });
+    let reads = 0;
+    const origRead = db.logsRead.bind(db);
+    db.logsRead = async (...a) => { reads++; return origRead(...a); };
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ blockHash: bhash(50) }), ctx);
+    assert.deepEqual(rep.result, ['verbatim']);
+    assert.equal(reads, 0);
+    assert.equal(db.puts, 0);
+});
+
 
 test('moving selector resolves once; pending forwards verbatim', async () => {
     const db = new FakeDb();
@@ -791,33 +856,60 @@ test('primary floor split: below floor archive, above primary', async () => {
     assert.equal(prim.seen.length, 1); // bucket 1
     assert.equal(arch.seen[0].params[0].toBlock, q(1999));
     assert.equal(prim.seen[0].params[0].fromBlock, q(2000));
-    // Durable coverage is an archive-authority claim: the primary fill served
-    // the response but committed nothing (watermark samples cannot prove the
-    // actual query's completeness).
+    // Honest-primary model: the primary range is above the verified watermark
+    // floor, so its fill publishes proven coverage under prov 'primary'.
     const provs = new Set(db.coverage.map(c => c.prov));
-    assert.deepEqual([...provs], ['archive']);
-    assert.ok(db.coverage.every(c => c.hi <= 1999));
-    // Repeat: archive bucket still hits cache; the primary range is refetched.
+    assert.deepEqual([...provs].sort(), ['archive', 'primary']);
+    assert.ok(db.coverage.some(c => c.prov === 'archive' && c.hi <= 1999));
+    assert.ok(db.coverage.some(c => c.prov === 'primary' && c.lo >= 2000));
+    // Repeat: both buckets now hit durable coverage — nothing refetched.
     await svc.execute(call({ fromBlock: '0x0', toBlock: q(3999), topics: [topic(7)] }), ctx);
     assert.equal(arch.seen.length, 1);
+    assert.equal(prim.seen.length, 1);
+});
+
+test('below floor: primary fill is served but never durable', async () => {
+    const db = new FakeDb();
+    // Route resolves primary below the watermark floor (contract violation or
+    // racing floor): rows serve this response but must never publish coverage.
+    const prim = upstream(async () => ok([mkLog(100, 0, { address: addr(1), topics: [topic(7)] })]));
+    const arch = upstream(async () => ok([]));
+    const { ctx } = mkCtx({ F: 1999, primaryFloor: 2000, archiveSend: arch, primarySend: prim });
+    ctx.route = (lo, hi, exclude) =>
+        exclude === 'primary' ? { role: 'archive', send: arch } : { role: 'primary', send: prim };
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x100', address: addr(1), topics: [topic(7)] }), ctx);
+    assert.equal(rep.result.length, 1); // served for this request only
+    assert.equal(db.coverage.length, 0, 'below-floor primary fill must not commit coverage');
+    assert.equal(db.logs.length, 0, 'below-floor primary fill must not commit rows');
+    // A later identical request refetches — nothing was poisoned durably.
+    await svc.execute(call({ fromBlock: '0x0', toBlock: '0x100', address: addr(1), topics: [topic(7)] }), ctx);
     assert.equal(prim.seen.length, 2);
 });
 
-test('primary fill is served but never durable (silent truncation is safe)', async () => {
+test('primary fill above floor commits exact proven coverage', async () => {
     const db = new FakeDb();
-    // Primary silently returns a truncated log set — undetectable per-row.
     const prim = upstream(async () => ok([mkLog(2100, 0, { address: addr(1), topics: [topic(7)] })]));
     const arch = upstream(async () => ok([]));
     const { ctx } = mkCtx({ F: 3999, primaryFloor: 2000, archiveSend: arch, primarySend: prim });
     const svc = new LogsService(db);
     const rep = await svc.execute(call({ fromBlock: q(2000), toBlock: q(3999), address: addr(1), topics: [topic(7)] }), ctx);
-    assert.equal(rep.result.length, 1); // served for this request only
-    assert.equal(db.coverage.length, 0, 'primary fill must not commit coverage');
-    assert.equal(db.logs.length, 0, 'primary fill must not commit rows');
-    // A later identical request refetches — nothing was poisoned durably.
+    assert.equal(rep.result.length, 1);
+    // Primary persisted: rows + coverage recorded under its provenance.
+    assert.ok(db.coverage.length > 0);
+    assert.ok(db.coverage.every(c => c.prov === 'primary'));
+    assert.equal(db.logs.length, 1);
+    // A later identical request is served fully from durable coverage.
     const rep2 = await svc.execute(call({ fromBlock: q(2000), toBlock: q(3999), address: addr(1), topics: [topic(7)] }), ctx);
-    assert.equal(prim.seen.length, 2);
+    assert.equal(prim.seen.length, 1, 'primary coverage must satisfy the repeat');
     assert.equal(rep2.result.length, 1);
+    // Invalidation: a namespace rollover (log epoch/generation fence) revokes
+    // the primary coverage; the range is refetched under the new ns.
+    ctx.ns = () => 't:1:g0:l1';
+    const rep3 = await svc.execute(call({ fromBlock: q(2000), toBlock: q(3999), address: addr(1), topics: [topic(7)] }), ctx);
+    assert.equal(rep3.result.length, 1);
+    assert.equal(prim.seen.length, 2);
+    assert.ok(db.coverage.some(c => c.ns === 't:1:g0:l1'));
 });
 
 test('failover excludes the send-time route, not the stale planned role', async () => {
@@ -876,6 +968,29 @@ test('volatile single-source: no durable rows, error propagates', async () => {
     assert.equal(rep.error?.message, 'boom');
     assert.ok(db.coverage.every(c => c.hi <= 100)); // volatile range never committed
 });
+test('volatile passthrough: uses volatile route handle, retries alternate once', async () => {
+    const db = new FakeDb();
+    // Oversized valid filter forwards verbatim; the dead preferred route must
+    // fail over to the alternate volatile route exactly once, never cache.
+    const big = Array.from({ length: 4100 }, (_, i) => addr(i));
+    const dead = upstream(async () => { throw new Error('HTTP 503'); });
+    const alive = upstream(async () => ok([{ marker: 'alt' }]));
+    const { ctx } = mkCtx({ F: 1999, volatileSource: 'archive', archiveSend: dead, primarySend: alive });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: big }), ctx);
+    assert.deepEqual(rep.result, [{ marker: 'alt' }]);
+    assert.equal(dead.seen.length, 1);
+    assert.equal(alive.seen.length, 1);
+    assert.equal(db.coverage.length, 0);
+    assert.equal(db.logs.length, 0);
+    // No alternate route at all -> error, never synthetic success.
+    const { ctx: ctx2 } = mkCtx({ F: 1999, volatileSource: 'archive', archiveSend: dead });
+    ctx2.routeVolatile = (lo, hi, exclude) =>
+        exclude === 'archive' ? null : { role: 'archive', send: dead };
+    const rep2 = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: big }), ctx2);
+    assert.equal(rep2.error?.code, -32603);
+});
+
 
 test('dedupeSortRows: casing/quantity variants are the same log, not a conflict', () => {
     const r1 = rawLogRow(mkLog(0x10, 0));
@@ -904,7 +1019,7 @@ test('parseFilter redacts attacker-controlled field names in errors', () => {
 test('oversized valid filter: exact verbatim passthrough, never cached', async () => {
     const db = new FakeDb();
     const big = Array.from({ length: 4100 }, (_, i) => addr(i));
-    const send = upstream(async c => ok([{ marker: 'passthrough' }]));
+    const send = upstream(async () => ok([{ marker: 'passthrough' }]));
     const { ctx } = mkCtx({ F: 1999, archiveSend: send });
     const svc = new LogsService(db);
     const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: big, topics: [topic(7)] }), ctx);
