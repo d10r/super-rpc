@@ -162,7 +162,8 @@ function mkCtx(o = {}) {
                 return { role, send: role === 'primary' ? primarySend : archiveSend };
             },
             send: (src, calls) => (src === 'primary' ? primarySend : archiveSend)(calls),
-            canonicalHashAt: o.canonicalHashAt ?? (async h => bhash(h)),
+            cachedCanonicalHashAt: o.cachedCanonicalHashAt ?? (async h => bhash(h)),
+            canonicalHashesAt: o.canonicalHashesAt ?? (async hs => new Map(hs.map(h => [h, bhash(h)]))),
             logger: { warn() {} },
         },
         archiveSend,
@@ -1086,4 +1087,199 @@ test('wide range plans buckets in bounded windows', async () => {
     assert.deepEqual(rep.result, []);
     assert.ok(maxInflightReads <= 64, `planning window exceeded: ${maxInflightReads}`);
     assert.ok(db.coverage.some(c => c.k === 149));
+});
+
+test('primary fill resolves missing canonical heights in one grouped call', async () => {
+    const db = new FakeDb();
+    // Two logs at height 10 and one at 11: the distinct-height set {10,11}
+    // must reach canonicalHashesAt exactly once — no per-row/per-height
+    // sequential resolves, and the primary path never uses the cached-only
+    // pointer.
+    const rows = [
+        mkLog(10, 0, { address: addr(1), topics: [topic(7)] }),
+        mkLog(10, 1, { address: addr(1), topics: [topic(7)] }),
+        mkLog(11, 0, { address: addr(1), topics: [topic(7)] }),
+    ];
+    const prim = upstream(async () => ok(rows));
+    const canonCalls = [];
+    const cachedCalls = [];
+    const { ctx } = mkCtx({
+        F: 1999, primaryFloor: 0, primarySend: prim,
+        cachedCanonicalHashAt: async h => { cachedCalls.push(h); return bhash(h); },
+        canonicalHashesAt: async hs => { canonCalls.push([...hs]); return new Map(hs.map(h => [h, bhash(h)])); },
+    });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x13', address: addr(1), topics: [topic(7)] }), ctx);
+    assert.equal(rep.result.length, 3, JSON.stringify(rep));
+    assert.deepEqual(canonCalls, [[10, 11]]);
+    assert.deepEqual(cachedCalls, []);
+    assert.ok(db.coverage.every(c => c.prov === 'primary'));
+});
+
+test('canonical pointer conflict: invalid child falls back, last resort fails closed', async () => {
+    // The cached pointer at 10 is bhash(10); whichever source serves a row
+    // carrying a different hash at that height produces an invalid child.
+    const wrong = upstream(async () => ok([mkLog(10, 0, { blockHash: bhash(999), address: addr(1), topics: [topic(7)] })]));
+    const good = upstream(async () => ok([mkLog(10, 0, { address: addr(1), topics: [topic(7)] })]));
+    // Archive conflicts with the cached pointer -> retried on primary, whose
+    // strict check resolves the height itself.
+    {
+        const db = new FakeDb();
+        const canonCalls = [], cachedCalls = [];
+        const { ctx } = mkCtx({
+            F: 1999, primaryFloor: 0,
+            cachedCanonicalHashAt: async h => { cachedCalls.push(h); return bhash(h); },
+            canonicalHashesAt: async hs => { canonCalls.push([...hs]); return new Map(hs.map(h => [h, bhash(h)])); },
+        });
+        ctx.route = (lo, hi, exclude) =>
+            exclude === 'archive' ? { role: 'primary', send: good } : { role: 'archive', send: wrong };
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: addr(1), topics: [topic(7)] }), ctx);
+        assert.equal(rep.result.length, 1, `expected fallback rows, got ${JSON.stringify(rep)}`);
+        assert.equal(wrong.seen.length, 1);
+        assert.equal(good.seen.length, 1);
+        assert.deepEqual(cachedCalls, [10]); // archive checked the cached pointer
+        assert.deepEqual(canonCalls, [[10]]); // primary resolved its own miss
+        assert.ok(db.coverage.every(c => c.prov === 'primary'));
+    }
+    // Primary conflicts with the grouped resolve -> retried on archive.
+    {
+        const db = new FakeDb();
+        const canonCalls = [];
+        const { ctx } = mkCtx({
+            F: 1999, primaryFloor: 0,
+            canonicalHashesAt: async hs => { canonCalls.push([...hs]); return new Map(hs.map(h => [h, bhash(h)])); },
+        });
+        ctx.route = (lo, hi, exclude) =>
+            exclude === 'primary' ? { role: 'archive', send: good } : { role: 'primary', send: wrong };
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: addr(1), topics: [topic(7)] }), ctx);
+        assert.equal(rep.result.length, 1, `expected fallback rows, got ${JSON.stringify(rep)}`);
+        assert.deepEqual(canonCalls, [[10]]);
+        assert.ok(db.coverage.every(c => c.prov === 'archive'));
+    }
+    // No alternate route: the data fault propagates, proving no coverage.
+    {
+        const db = new FakeDb();
+        const { ctx } = mkCtx({ F: 1999 });
+        ctx.route = (lo, hi, exclude) => exclude === 'primary' ? null : { role: 'primary', send: wrong };
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: addr(1), topics: [topic(7)] }), ctx);
+        assert.equal(rep.error?.message, 'log blockHash conflicts with canonical pointer');
+        assert.equal(db.coverage.length, 0, 'an invalid child proves no coverage');
+        assert.equal(db.logs.length, 0);
+    }
+});
+
+test('archive trusts heights without a cached pointer and never resolves', async () => {
+    const db = new FakeDb();
+    const send = upstream(async () => ok([mkLog(10, 0, { blockHash: '0x' + 'aa'.repeat(32), address: addr(1), topics: [topic(7)] })]));
+    const canonCalls = [];
+    const { ctx } = mkCtx({
+        F: 1999, archiveSend: send,
+        cachedCanonicalHashAt: async () => undefined,
+        canonicalHashesAt: async hs => { canonCalls.push(hs); return new Map(); },
+    });
+    const svc = new LogsService(db);
+    const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: '0x10', address: addr(1), topics: [topic(7)] }), ctx);
+    assert.equal(rep.result.length, 1, JSON.stringify(rep));
+    assert.deepEqual(canonCalls, [], 'archive rows must not trigger an upstream resolve');
+    assert.equal(db.coverage.length, 1);
+    assert.equal(db.logs.length, 1);
+});
+
+test('volatile fills never consult canonical pointers; mixed-fork child rejected', async () => {
+    const fin = upstream(async () => ok([]));
+    let canonCalls = 0, cachedCalls = 0;
+    const canon = {
+        cachedCanonicalHashAt: async h => { cachedCalls++; return bhash(h); },
+        canonicalHashesAt: async hs => { canonCalls++; return new Map(hs.map(h => [h, bhash(h)])); },
+    };
+    // Consistent volatile rows at arbitrary (uncached) hashes serve fine.
+    {
+        const db = new FakeDb();
+        const vol = upstream(async () => ok([
+            mkLog(150, 0, { blockHash: '0x' + 'aa'.repeat(32), topics: [topic(7)] }),
+            mkLog(150, 1, { blockHash: '0x' + 'aa'.repeat(32), topics: [topic(7)] }),
+            mkLog(151, 0, { blockHash: '0x' + 'bb'.repeat(32), topics: [topic(7)] }),
+        ]));
+        const { ctx } = mkCtx({ F: 100, archiveSend: fin, volatileSource: 'archive', ...canon });
+        ctx.routeVolatile = () => ({ role: 'archive', send: vol });
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: q(50), toBlock: q(200), topics: [topic(7)] }), ctx);
+        assert.equal(rep.result.length, 3, JSON.stringify(rep));
+        assert.equal(canonCalls, 0);
+        assert.equal(cachedCalls, 0);
+    }
+    // One child reporting two hashes at the same height is invalid.
+    {
+        const db = new FakeDb();
+        const vol = upstream(async () => ok([
+            mkLog(150, 0, { blockHash: '0x' + 'aa'.repeat(32), topics: [topic(7)] }),
+            mkLog(150, 1, { blockHash: '0x' + 'bb'.repeat(32), topics: [topic(7)] }),
+        ]));
+        const { ctx } = mkCtx({ F: 100, archiveSend: fin, volatileSource: 'archive', ...canon });
+        ctx.routeVolatile = (lo, hi, exclude) => exclude ? null : { role: 'archive', send: vol };
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: q(101), toBlock: q(200), topics: [topic(7)] }), ctx);
+        assert.equal(rep.error?.message, 'conflicting log blockHash at height 150');
+        assert.equal(db.coverage.length, 0);
+        assert.equal(canonCalls, 0);
+        assert.equal(cachedCalls, 0);
+    }
+    // A mixed-fork child must not poison the healthy alternate route: the
+    // retried rows are judged on their own consistency, not the bad hashes.
+    {
+        const db = new FakeDb();
+        const bad = upstream(async () => ok([
+            mkLog(150, 0, { blockHash: '0x' + 'cc'.repeat(32), topics: [topic(7)] }),
+            mkLog(150, 1, { blockHash: '0x' + 'dd'.repeat(32), topics: [topic(7)] }),
+        ]));
+        const good = upstream(async () => ok([
+            mkLog(150, 0, { blockHash: '0x' + 'aa'.repeat(32), topics: [topic(7)] }),
+            mkLog(150, 1, { blockHash: '0x' + 'aa'.repeat(32), topics: [topic(7)] }),
+        ]));
+        // Fixture routeVolatile falls back to primary when archive is excluded.
+        const { ctx } = mkCtx({
+            F: 100, archiveSend: bad, primarySend: good, volatileSource: 'archive', ...canon,
+        });
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: q(101), toBlock: q(200), topics: [topic(7)] }), ctx);
+        assert.equal(rep.result.length, 2, JSON.stringify(rep));
+        assert.equal(bad.seen.length, 1);
+        assert.equal(good.seen.length, 1);
+        assert.equal(canonCalls, 0);
+        assert.equal(cachedCalls, 0);
+    }
+});
+
+test('selector pins: enforced on volatile rows, never bless finalized data', async () => {
+    // 'latest' resolved to (150, bhash(150)): a volatile row at that height
+    // carrying a different hash contradicts the request snapshot.
+    {
+        const db = new FakeDb();
+        const vol = upstream(async () => ok([mkLog(150, 0, { blockHash: '0x' + 'aa'.repeat(32), topics: [topic(7)] })]));
+        const { ctx } = mkCtx({
+            F: 100, archiveSend: upstream(async () => ok([])), volatileSource: 'archive',
+            resolveTag: async () => ({ height: 150, hash: bhash(150) }),
+        });
+        ctx.routeVolatile = (lo, hi, exclude) => exclude ? null : { role: 'archive', send: vol };
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: q(120), toBlock: 'latest', topics: [topic(7)] }), ctx);
+        assert.equal(rep.error?.message, 'conflicting log blockHash at height 150');
+    }
+    // A pin at a finalized height is just a selector hint: finalized rows
+    // verify against canonical pointers, so a stale pin cannot poison them.
+    {
+        const db = new FakeDb();
+        const send = upstream(async () => ok([mkLog(50, 0, { address: addr(1), topics: [topic(7)] })]));
+        const { ctx } = mkCtx({
+            F: 100, archiveSend: send,
+            resolveTag: async () => ({ height: 50, hash: '0x' + 'cc'.repeat(32) }),
+        });
+        const svc = new LogsService(db);
+        const rep = await svc.execute(call({ fromBlock: '0x0', toBlock: 'latest', address: addr(1), topics: [topic(7)] }), ctx);
+        assert.equal(rep.result.length, 1, JSON.stringify(rep));
+        assert.equal(db.logs.length, 1);
+    }
 });

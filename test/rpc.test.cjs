@@ -1410,3 +1410,161 @@ test('reorg orphan: warmed tip hash keeps hash semantics; no durable row aliases
     'SELECT COUNT(*) c FROM point_results WHERE dep_hash IS NOT NULL AND hex(dep_hash) = ?', [hex]), 0,
     'orphan hash must never be durable-admitted');
 });
+
+// --------------------------------------------------- canonical log pointers
+// The logs engine consumes canonical pointers through two ctx callbacks:
+// cachedCanonicalHashAt (local-only: finalized in-memory pointers + the
+// durable canonical_headers index) checks authority-served rows, while
+// canonicalHashesAt batches distinct uncached heights through one bounded
+// authority resolve send — reserved for finalized-primary strict checking.
+// An archive-route read therefore buys ZERO resolve block-by-number calls
+// (the 2-getLogs / 335-sequential-resolve production regression).
+
+test('archive_only getLogs: zero resolve block-by-number over populated blocks', { timeout: 120000 }, async (t) => {
+  // deterministic chain: one cfa log in EVERY block, so the finalized window
+  // covers >=50 distinct populated heights by construction
+  const chain = new Chain({ seed: 5, genesis: 0, finalityDepth: FINALITY });
+  for (let i = 0; i < 80; i++) {
+    chain.emit(STATIC.cfa, SIG('FlowUpdated'), [pad32(addr(`tok${i}`))]);
+    chain.mine();
+  }
+  const w = await mkWorld({ chain, net: { primaryLogsMode: 'archive_only' } });
+  t.after(() => w.cleanup());
+  const { primary, archive, rpc } = w;
+  await settle([primary, archive]);
+  const Fh = w.F();
+  assert.ok(Fh >= 50, `need >=50 populated finalized blocks, F=${Fh}`);
+  const byNum = () => methodCalls(primary, 'eth_getBlockByNumber').length +
+    methodCalls(archive, 'eth_getBlockByNumber').length;
+  const filter = { fromBlock: qty(0), toBlock: qty(Fh), address: STATIC.cfa };
+
+  // cold fill: authority rows are checked against LOCAL canonical pointers
+  // only — a pointer miss is trusted, never an excuse for a resolve
+  primary.reset(); archive.reset();
+  const r1 = await rpc.call('eth_getLogs', [filter]);
+  const v1 = verify('eth_getLogs', [filter], r1, w.oracle, 'archive-only cold fill');
+  ok(t, v1, 'eth_getLogs');
+  const distinct = new Set(r1.json.result.map(l => unqty(l.blockNumber)));
+  assert.ok(distinct.size >= 50, `expected >=50 distinct populated heights, got ${distinct.size}`);
+  assert.equal(byNum(), 0, 'archive-route fill must not buy canonical resolves');
+
+  // warm read over committed coverage: still zero, and no upstream at all
+  primary.reset(); archive.reset();
+  const r2 = await rpc.call('eth_getLogs', [filter]);
+  assert.deepEqual(canonLogs(r2.json.result), canonLogs(r1.json.result));
+  assert.equal(byNum(), 0, 'covered re-read must not buy canonical resolves');
+  assert.equal(upCalls(primary, archive), 0, 'committed coverage must be a pure hit');
+});
+
+test('getLogs: cached-pointer and intra-reply hash conflicts reject without committing coverage', { timeout: 120000 }, async (t) => {
+  const w = await mkWorld({ net: { primaryLogsMode: 'archive_only' } });
+  t.after(() => w.cleanup());
+  const { primary, archive, rpc, chain } = w;
+  await settle([primary, archive]);
+  const Fh = w.F();
+  const badHash = `0x${'ab'.repeat(32)}`;
+  const orig = archive._dispatch.bind(archive);
+
+  // cached canonical pointer conflict: prime the pointer at a height carrying
+  // a cfa log via a finalized block read, then have the archive stamp those
+  // rows with a foreign block hash
+  const h = chain.blocks.filter(b => unqty(b.number) <= Fh).map(b => unqty(b.number)).reverse()
+    .find(n => chain.block(n)._logs.some(l => lc(l.address) === STATIC.cfa));
+  assert.ok(h !== undefined, 'need a finalized block carrying a cfa log');
+  await expect(t, w, 'eth_getBlockByNumber', [qty(h), false]);
+  archive._dispatch = (m, p) => {
+    const out = orig(m, p);
+    if (m === 'eth_getLogs' && Array.isArray(out)) {
+      for (const l of out) if (unqty(l.blockNumber) === h) l.blockHash = badHash;
+    }
+    return out;
+  };
+  const fConf = { fromBlock: qty(h), toBlock: qty(Math.min(Fh, h + 10)), address: STATIC.cfa };
+  const rConf = await rpc.call('eth_getLogs', [fConf]);
+  archive._dispatch = orig;
+  assert.ok(rConf.json.error, 'rows conflicting with a cached canonical pointer must reject');
+  assert.match(rConf.json.error.message, /canonical pointer/i, 'expected LogDataError conflict message');
+
+  // the corrected retry must not commit coverage for the conflicted region,
+  // and the foreign rows must never land in the durable tier
+  assert.equal(dbCount(w.svc.dbPath,
+    'SELECT COUNT(*) c FROM log_coverage WHERE lo <= ? AND hi >= ?', [h, h]), 0,
+    'conflicted region must never commit coverage');
+  assert.equal(dbCount(w.svc.dbPath,
+    'SELECT COUNT(*) c FROM logs WHERE hex(block_hash) = ?', [badHash.slice(2).toUpperCase()]), 0,
+    'conflicting rows must never reach the durable tier');
+
+  // same-height divergent hashes inside ONE reply reject too, with no cached
+  // pointer involved at all
+  const h2 = chain.blocks.filter(b => unqty(b.number) <= Fh).map(b => unqty(b.number))
+    .find(n => chain.block(n)._logs.length >= 2);
+  assert.ok(h2 !== undefined, 'need a finalized block with >=2 logs');
+  archive._dispatch = (m, p) => {
+    const out = orig(m, p);
+    if (m === 'eth_getLogs' && Array.isArray(out)) {
+      let flip = false;
+      for (const l of out) if (unqty(l.blockNumber) === h2 && (flip = !flip)) l.blockHash = badHash;
+    }
+    return out;
+  };
+  const rSplit = await rpc.call('eth_getLogs', [{ fromBlock: qty(h2), toBlock: qty(h2) }]);
+  archive._dispatch = orig;
+  assert.ok(rSplit.json.error, 'same-height divergent hashes must reject');
+  assert.match(rSplit.json.error.message, /conflict/i);
+  assert.equal(dbCount(w.svc.dbPath,
+    'SELECT COUNT(*) c FROM logs WHERE hex(block_hash) = ?', [badHash.slice(2).toUpperCase()]), 0,
+    'split-hash rows must never reach the durable tier');
+  assert.equal(dbCount(w.svc.dbPath,
+    'SELECT COUNT(*) c FROM log_coverage WHERE lo <= ? AND hi >= ?', [h2, h2]), 0,
+    'split-hash region must never commit coverage');
+});
+
+test('durable fill reuses the resolved authority body: one by-number per fresh height', { timeout: 120000 }, async (t) => {
+  // sole-authority world: the canonical resolve for a finalized numeric
+  // eth_getBlockByNumber(h,false) IS the exact wire payload the authority
+  // fill leg needs — exactly ONE by-number call for that height, never a
+  // verbatim duplicate re-fetch. A full=true call still buys the real body.
+  const w = await mkWorld({ prim: { none: true } });
+  t.after(() => w.cleanup());
+  const { archive, chain } = w;
+  await settle([archive]);
+  const nonEmpty = chain.blocks.filter(b => unqty(b.number) <= w.F() && b.transactions.length > 0).at(-1);
+  assert.ok(nonEmpty, 'need a finalized non-empty block');
+  const h = unqty(nonEmpty.number);
+
+  archive.reset();
+  const r1 = await expect(t, w, 'eth_getBlockByNumber', [qty(h), false]);
+  assert.equal(lc(r1.json.result.hash), lc(nonEmpty.hash));
+  const byNum = methodCalls(archive, 'eth_getBlockByNumber').filter(e => e.params[0] === qty(h));
+  assert.equal(byNum.length, 1, 'resolve + fill must share ONE authority by-number call');
+  assert.deepEqual(byNum[0].params, [qty(h), false]);
+
+  // full-body reads are not reusable — a true-form call fetches the body
+  archive.reset();
+  const r2 = await expect(t, w, 'eth_getBlockByNumber', [qty(h), true]);
+  assert.equal(r2.json.result.transactions.length, nonEmpty.transactions.length);
+  for (const tx of r2.json.result.transactions) {
+    assert.equal(typeof tx, 'object', 'full=true must carry transaction objects');
+  }
+  const byNum2 = methodCalls(archive, 'eth_getBlockByNumber').filter(e => e.params[0] === qty(h));
+  assert.equal(byNum2.length, 1, 'full=true still performs a real body fetch');
+  assert.deepEqual(byNum2[0].params, [qty(h), true]);
+});
+
+test('volatile numeric getLogs: zero canonical resolves', { timeout: 120000 }, async (t) => {
+  const w = await mkWorld();
+  t.after(() => w.cleanup());
+  const { primary, archive, rpc } = w;
+  await settle([primary, archive]);
+  const Fh = w.F();
+  const head = w.chain.height();
+  assert.ok(head > Fh, 'need unfinalized headroom');
+  const filter = { fromBlock: qty(Fh + 1), toBlock: qty(head), address: STATIC.cfa };
+  primary.reset(); archive.reset();
+  const r = await rpc.call('eth_getLogs', [filter]);
+  const v = verify('eth_getLogs', [filter], r, w.oracle, 'volatile numeric logs');
+  ok(t, v, 'eth_getLogs');
+  const byNum = methodCalls(primary, 'eth_getBlockByNumber').length +
+    methodCalls(archive, 'eth_getBlockByNumber').length;
+  assert.equal(byNum, 0, 'volatile fills verify against per-request expectations, never canonical resolves');
+});

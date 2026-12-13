@@ -50,8 +50,16 @@ export interface LogsContext {
     ns(): string;
     // Finality snapshot sampled for this request.
     finality(): { F: number; generation: number };
-    // Canonical header hash at a finalized/canonical height (index-backed).
-    canonicalHashAt(height: number): Promise<string | undefined>;
+    // Locally cached canonical pointer at a height (durable header index /
+    // observed canonical headers only; never an upstream resolve).
+    // undefined = no cached opinion, not proof of non-canonicality.
+    cachedCanonicalHashAt(height: number): Promise<string | undefined>;
+    // Canonical header hashes for distinct heights missing from the
+    // request-local memo; callers batch every miss into one call. Used only
+    // for finalized primary strict checking; implementations apply the same
+    // canonical semantics as a per-height upstream by-number lookup (local
+    // index first). Heights absent from the map are unresolved.
+    canonicalHashesAt(heights: number[]): Promise<Map<number, string>>;
     // Canonicality lookup for blockHash-form filters.
     resolveBlockHash(hash: string): Promise<
         { kind: 'finalized' | 'canonical' | 'orphan' | 'unknown'; height?: number }

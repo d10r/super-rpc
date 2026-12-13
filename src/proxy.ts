@@ -73,6 +73,7 @@ const CAP_FOR: Record<string, Capability> = {
 const VOLATILE_TTL_MS = 4_000;
 const TXLIST_CACHE_MAX = 4096;
 const MEM_HEADER_MAX = 8192;
+const CANON_PTR_MAX = 8192;
 
 // Bounded recent-header memory (never durable): populated from every observed
 // by-number/by-hash block reply, volatile heights included. `canonical` marks
@@ -199,6 +200,13 @@ interface NetState {
     netVersion?: string;
     // bounded recent-header memory: hash -> observed block header
     memHeaders: Map<string, MemHeader>;
+    // finalized-grade canonical height->hash pointers (memory only; the
+    // durable canonical_headers index backs misses). Only headers proven
+    // canonical at/below F may enter — a canonical-but-above-F hint must
+    // never be promoted by later F advancement or a tip reorg; canonAtGen
+    // fences the whole map on generation rolls
+    canonAt: Map<number, string>;
+    canonAtGen: number;
     // small recent tx-list cache for receipt/tx validation (canonical only)
     txLists: Map<string, { height: number; hash: string; txs: string[] }>;
     // last time an upstream head observation advanced (head-age metric)
@@ -275,6 +283,11 @@ class Batch {
 interface ResolvedSelector {
     // canonical finalized target -> durable path
     finalized?: { height: number; hash: string };
+    // the authority body already fetched while resolving `finalized` — set
+    // only when the resolve call itself fetched the block (numeric false-form
+    // wire shape); lets the durable fill's authority leg skip an identical
+    // re-fetch. Never crosses requests: carried on the resolution result only.
+    resolvedBlock?: unknown;
     // non-finalized or non-canonical: forward verbatim (volatile)
     volatile?: boolean;
     // authority-only volatile (hash semantics: orphan/unknown/canonical> F)
@@ -362,7 +375,8 @@ export class ProxyService {
             const net: NetState = {
                 cfg, primary, archive, auth, generation: 0, logEpoch: 0,
                 wms, ready: false, anchored: false, metaOk: true, metaF: 0, metaHash: '',
-                txLists: new Map(), memHeaders: new Map(), headAt: Date.now(), primaryHeadAt: 0,
+                txLists: new Map(), memHeaders: new Map(), canonAt: new Map(), canonAtGen: -1,
+                headAt: Date.now(), primaryHeadAt: 0,
             };
             this.nets.set(cfg.name, net);
         }
@@ -844,14 +858,14 @@ export class ProxyService {
             return this.volatileFetch(net, call, batch, { authorityOnly: res.authorityOnly, noCache: !latestTag });
         }
         const { height, hash } = res.finalized!;
-        return this.durableRead(net, gen, call, v, height, hash, batch);
+        return this.durableRead(net, gen, call, v, height, hash, batch, res.resolvedBlock);
     }
 
     // Resolved canonical <=F read: durable hit check, then a singleflighted
     // validated fill. Also the tail of the optimistic hash path once a hash
     // proves canonical-finalized.
     private async durableRead(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
-        height: number, hash: string, batch: Batch): Promise<RpcReply> {
+        height: number, hash: string, batch: Batch, resolvedBlock?: unknown): Promise<RpcReply> {
         if (!DURABLE.has(call.method)) {
             return this.volatileFetch(net, call, batch, {});
         }
@@ -867,11 +881,11 @@ export class ProxyService {
             return rpcResult(stored.result);
         }
         return this.singleflight(net, `sf:${ns}:${call.method}:${key}`,
-            () => this.fetchDurable(net, gen, call, v, height, hash, key, batch));
+            () => this.fetchDurable(net, gen, call, v, height, hash, key, batch, resolvedBlock));
     }
 
     private async fetchDurable(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
-        height: number, hash: string, key: string, batch: Batch): Promise<RpcReply> {
+        height: number, hash: string, key: string, batch: Batch, resolvedBlock?: unknown): Promise<RpcReply> {
         const cap = CAP_FOR[call.method] ?? 'blocks';
         // Delivery contract: the canonical authority is always eligible. A
         // validated anchored primary leads only when per-capability retention
@@ -915,7 +929,8 @@ export class ProxyService {
                 // rewritten to the resolved canonical target
                 const params = v.params.slice();
                 params[v.selectorIndex ?? params.length - 1] = selectorWire(v.selector!, { height, hash }, form);
-                reply = await batch.enqueue(up, { method: call.method, params });
+                reply = this.reuseResolvedBlock(net, up, call, params, resolvedBlock)
+                    ?? await batch.enqueue(up, { method: call.method, params });
                 const c0 = isRpcError(reply) ? classifyReply(reply) : undefined;
                 const unsupported = !!c0 && (c0.kind === 'unsupported_selector' || c0.kind === 'invalid_request');
                 if (!unsupported) {
@@ -1011,6 +1026,10 @@ export class ProxyService {
             if (k !== undefined) net.memHeaders.delete(k);
         }
         net.memHeaders.set(ref.hash, e);
+        // only FINALIZED-grade evidence seeds the height->hash pointer map:
+        // canonical-at-observation AND already at/below F, so a later reorg or
+        // F advancement can never promote a since-orphaned tip block
+        if (e.finalized) this.noteCanonPtr(net, ref.height, ref.hash);
     }
 
     // Explicitly hash-addressed reads: eth_getBlockByHash,
@@ -1418,11 +1437,67 @@ export class ProxyService {
 
     // ------------------------------------------- canonical header resolution
 
-    private async canonicalHashAt(net: NetState, height: number): Promise<string | undefined> {
+    // Canonical height->hash pointer memory: filled only by finalized-grade
+    // evidence (see noteHeader) — never durable itself, and fenced by
+    // canonAtGen so a rolled reorg epoch can never inherit pre-reorg pointers.
+    private canonPtr(net: NetState, height: number): string | undefined {
+        if (net.canonAtGen !== net.generation) {
+            net.canonAt.clear();
+            net.canonAtGen = net.generation;
+        }
+        const h = net.canonAt.get(height);
+        if (h === undefined) return undefined;
+        net.canonAt.delete(height); net.canonAt.set(height, h); // LRU refresh
+        return h;
+    }
+
+    private noteCanonPtr(net: NetState, height: number, hash: string): void {
+        if (net.canonAtGen !== net.generation) {
+            net.canonAt.clear();
+            net.canonAtGen = net.generation;
+        }
+        net.canonAt.delete(height);
+        if (net.canonAt.size >= CANON_PTR_MAX) {
+            const k = net.canonAt.keys().next().value;
+            if (k !== undefined) net.canonAt.delete(k);
+        }
+        net.canonAt.set(height, hash);
+    }
+
+    // Local-only canonical pointer for log-row checking: the in-memory
+    // finalized-grade pointer map plus the durable canonical_headers index —
+    // NEVER an upstream call. A miss is the caller's to batch through
+    // canonicalHashesAt (primary strict checking) or to trust (authority-
+    // served rows need no pointer).
+    private async cachedCanonicalHashAt(net: NetState, height: number): Promise<string | undefined> {
+        const ptr = this.canonPtr(net, height);
+        if (ptr !== undefined) return ptr;
+        // generation sampled before the durable read: a mid-flight flip means
+        // the row belongs to a revoked namespace — still answer the caller,
+        // but never let it publish into the new epoch's pointer map
+        const gen0 = net.generation;
+        const h = net.metaOk
+            ? await this.db.headerGet(this.pointNs(net), { height }).catch(() => undefined)
+            : undefined;
+        if (h && h.height === height) {
+            if (net.generation === gen0) this.noteCanonPtr(net, height, h.hash);
+            return h.hash;
+        }
+        return undefined;
+    }
+
+    private async canonicalHashAt(net: NetState, height: number,
+        out?: { block?: unknown }): Promise<string | undefined> {
+        const ptr = this.canonPtr(net, height);
+        if (ptr !== undefined) return ptr;
+        const gen0 = net.generation;
         const ns = this.pointNs(net);
         const F = net.fin?.snapshot?.F;
         const h = net.metaOk ? await this.db.headerGet(ns, { height }).catch(() => undefined) : undefined;
-        if (h && h.height === height) return h.hash;
+        if (h && h.height === height) {
+            if (net.generation === gen0) this.noteCanonPtr(net, height, h.hash);
+            return h.hash;
+        }
         const [reply] = await net.auth.sendRpc([
             { method: 'eth_getBlockByNumber', params: ['0x' + height.toString(16), false] },
         ], 'resolve').catch((): RpcReply[] => []);
@@ -1434,15 +1509,74 @@ export class ProxyService {
         // authority lookup for the same block
         const txs = blockTxHashes(reply.result);
         if (txs) this.stashTxList(net, blk.height, blk.hash, txs);
-        this.noteHeader(net, reply.result, { canonical: true, trusted: true, gen: net.generation });
+        // publish only under the generation sampled above — a mid-flight reorg
+        // must not write old-view evidence into the new epoch's memory
+        this.noteHeader(net, reply.result, { canonical: true, trusted: true, gen: gen0 });
+        // request-scoped: the same reply IS the false-form body a durable fill
+        // of this exact block would otherwise re-fetch verbatim
+        if (out) out.block = reply.result;
         // only FINALIZED heights may persist: an unfinalized header committed
         // now could become stale-finalized after a tip reorg
-        if (net.metaOk && F !== undefined && height <= F) {
+        if (net.metaOk && net.generation === gen0 && F !== undefined && height <= F) {
             await this.db.headerPut(ns, { height: blk.height, hash: blk.hash, parentHash: blk.parentHash }).catch(() => undefined);
         }
         return blk.hash;
     }
 
+    // Grouped canonical resolution for the logs engine's finalized-primary
+    // strict checking. Same per-height semantics as canonicalHashAt — the
+    // local cache tiers first, then the authority's own by-number view —
+    // but every distinct uncached height shares ONE sendRpc (Upstream.send
+    // bounds the JSON-RPC array size and chunk concurrency itself).
+    private async canonicalHashesAt(net: NetState, heights: number[]): Promise<Map<number, string>> {
+        const uniq = [...new Set(heights)];
+        const cached = await Promise.all(uniq.map(h => this.cachedCanonicalHashAt(net, h)));
+        const out = new Map<number, string>();
+        const missing: number[] = [];
+        for (let i = 0; i < uniq.length; i++) {
+            if (cached[i] !== undefined) out.set(uniq[i], cached[i]!);
+            else missing.push(uniq[i]);
+        }
+        if (missing.length === 0) return out;
+        // namespace/generation/finality sampled BEFORE the upstream await — a
+        // reorg mid-flight must not let these replies publish into a revoked
+        // epoch (the resolved pointers stay valid for the caller itself)
+        const gen0 = net.generation;
+        const ns = this.pointNs(net);
+        const F = net.fin?.snapshot?.F;
+        const replies = await net.auth.sendRpc(
+            missing.map(h => ({ method: 'eth_getBlockByNumber', params: ['0x' + h.toString(16), false] })),
+            'resolve',
+        ).catch((): RpcReply[] => []);
+        for (let i = 0; i < missing.length; i++) {
+            const reply = replies[i];
+            if (!reply || isRpcError(reply) || reply.result === null) continue;
+            const blk = parseBlockRef(reply.result);
+            if (!blk || blk.height !== missing[i]) continue;
+            const txs = blockTxHashes(reply.result);
+            if (txs) this.stashTxList(net, blk.height, blk.hash, txs);
+            this.noteHeader(net, reply.result, { canonical: true, trusted: true, gen: gen0 });
+            if (net.metaOk && net.generation === gen0 && F !== undefined && missing[i] <= F) {
+                await this.db.headerPut(ns,
+                    { height: blk.height, hash: blk.hash, parentHash: blk.parentHash }).catch(() => undefined);
+            }
+            out.set(missing[i], blk.hash);
+        }
+        return out;
+    }
+
+    // Request-scoped reuse: the canonical resolution for THIS request already
+    // fetched the exact wire payload the authority leg would re-issue — the
+    // numeric false-form eth_getBlockByNumber body. Only ever used on the
+    // authority leg (a primary keeps its serving preference and evidence
+    // path); the reply still runs the same validation as a fresh fetch, so
+    // an invalid body degrades exactly like a fetched one — never re-looped.
+    private reuseResolvedBlock(net: NetState, up: Upstream, call: RpcCall,
+        params: unknown[], resolvedBlock: unknown | undefined): RpcReply | undefined {
+        if (up !== net.auth || resolvedBlock === undefined) return undefined;
+        if (call.method !== 'eth_getBlockByNumber' || params[1] === true) return undefined;
+        return { result: resolvedBlock };
+    }
     private async resolveBlockHash(net: NetState, hash: string):
         Promise<{ kind: 'finalized' | 'canonical' | 'orphan' | 'unknown'; height?: number }> {
         // metaOk=false -> the durable tier's generation is untrusted: nothing
@@ -1497,8 +1631,9 @@ export class ProxyService {
                 return { volatile: true }; // latest/pending/safe
             case 'height': {
                 if (F !== undefined && sel.height <= F) {
-                    const hash = await this.canonicalHashAt(net, sel.height);
-                    if (hash) return { finalized: { height: sel.height, hash } };
+                    const out: { block?: unknown } = {};
+                    const hash = await this.canonicalHashAt(net, sel.height, out);
+                    if (hash) return { finalized: { height: sel.height, hash }, resolvedBlock: out.block };
                     return { volatile: true, authorityOnly: true };
                 }
                 return { volatile: true };
@@ -1899,7 +2034,12 @@ export class ProxyService {
             // untrusted: report no finality so the engine keeps every read on
             // volatile/archive routing and never stages durable coverage
             finality: () => ({ F: net.metaOk ? (net.fin?.snapshot?.F ?? -1) : -1, generation: net.generation }),
-            canonicalHashAt: (h: number) => this.canonicalHashAt(net, h),
+            // local-only canonical pointer (memory + durable index) for
+            // archive-served rows; grouped authority resolution reserved for
+            // finalized-primary strict checking (distinct uncached heights in
+            // one bounded sendRpc)
+            cachedCanonicalHashAt: (h: number) => this.cachedCanonicalHashAt(net, h),
+            canonicalHashesAt: (heights: number[]) => this.canonicalHashesAt(net, heights),
             resolveTag: (tag: string) => this.resolveTag(net, tag),
             resolveBlockHash: (h: string) => this.resolveBlockHash(net, h.toLowerCase()),
             primaryFloor: () => this.primaryLogsFloor(net),

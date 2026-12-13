@@ -211,8 +211,12 @@ interface RequestState {
     width: number;
     genesis: number;
     F: number;
-    /** Memoized canonical pointers per height for this request. */
+    /** Memoized canonical pointers per height for this request — populated
+     *  solely by grouped primary resolves. */
     canonical: Map<number, Promise<string | undefined>>;
+    /** Selector-resolved {height,hash} expectations (moving-tag pins):
+     *  volatile rows must match them; finalized rows never inherit them. */
+    pinned: Map<number, string>;
     collected: LogRow[];
     fatal?: string;
     firstError?: RpcErrorShape;
@@ -293,15 +297,6 @@ export class LogsService implements LogsHandler {
         return s;
     }
 
-    private canonicalAt(state: RequestState, height: number): Promise<string | undefined> {
-        let p = state.canonical.get(height);
-        if (!p) {
-            p = state.ctx.canonicalHashAt(height);
-            state.canonical.set(height, p);
-        }
-        return p;
-    }
-
     private async forwardVerbatim(
         call: RpcCall,
         ctx: LogsContext,
@@ -344,8 +339,10 @@ export class LogsService implements LogsHandler {
     /**
      * Moving selectors: resolve each distinct tag once against the volatile
      * authority into a pinned numeric range ('pending' and unresolvable tags
-     * forward verbatim). Resolved {height,hash} pairs seed the canonical memo
-     * so multi-chunk volatile fetches verify against the same snapshot.
+     * forward verbatim). Resolved {height,hash} pairs seed the request's
+     * per-height volatile expectations so multi-chunk volatile fetches
+     * verify against the same snapshot; finalized rows never inherit the
+     * hint — they verify against canonical pointers only.
      */
     private async executeMoving(
         call: RpcCall,
@@ -481,6 +478,7 @@ export class LogsService implements LogsHandler {
             genesis: ctx.network.genesisBlock,
             F: fin.F,
             canonical: new Map(),
+            pinned: new Map(),
             collected: [],
         };
     }
@@ -510,7 +508,7 @@ export class LogsService implements LogsHandler {
         for (let g = 0; g < 2; g++) {
             const state = this.newState(ctx);
             for (const p of pinned ?? []) {
-                state.canonical.set(p.height, Promise.resolve(p.hash.toLowerCase()));
+                state.pinned.set(p.height, p.hash.toLowerCase());
             }
             const reply = await this.executeNumericOnce(pf, state);
             if (!this.stale(state)) return reply;
@@ -913,17 +911,8 @@ export class LogsService implements LogsHandler {
                 if (task.expectHeight !== undefined && row.height !== task.expectHeight) {
                     throw new LogDataError('log height does not match resolved block');
                 }
-                const canon = await this.canonicalAt(state, row.height);
-                if (canon !== undefined && canon.toLowerCase() !== row.blockHash) {
-                    throw new LogDataError('log blockHash conflicts with canonical pointer');
-                }
-                if (canon === undefined && route.role === 'primary' && !task.volatile) {
-                    // No canonical reference to bless primary-sourced rows
-                    // against: fail closed, the fallback source can still prove.
-                    // Volatile heights legitimately have no pointer on any role.
-                    throw new LogDataError('no canonical pointer for primary log data');
-                }
             }
+            await this.checkChildHashes(state, route, task, rows);
         } catch (e) {
             if (e instanceof LogConsistencyError) {
                 result.fatal ??= e.message;
@@ -973,6 +962,73 @@ export class LogsService implements LogsHandler {
             }
             // Quota/other admission failures keep the in-memory served rows;
             // the interval simply remains uncovered for future requests.
+        }
+    }
+
+    /**
+     * Per-height hash agreement for one child reply: every row at a height
+     * must carry one blockHash, volatile children included. Volatile rows
+     * additionally check selector-pinned heights — canonical pointers never
+     * apply to them. Finalized rows check the canonical pointer once per
+     * distinct height: archive uses the locally cached pointer only and
+     * trusts heights without one; primary fails closed, resolving every
+     * memo-miss height in one grouped call.
+     */
+    private async checkChildHashes(
+        state: RequestState,
+        route: LogRoute,
+        task: FetchTask,
+        rows: LogRow[],
+    ): Promise<void> {
+        const byHeight = new Map<number, string>();
+        for (const row of rows) {
+            const seen = byHeight.get(row.height);
+            if (seen === undefined) {
+                byHeight.set(row.height, row.blockHash);
+            } else if (seen !== row.blockHash) {
+                throw new LogDataError(`conflicting log blockHash at height ${row.height}`);
+            }
+        }
+        if (task.volatile) {
+            for (const [h, hash] of byHeight) {
+                const pin = state.pinned.get(h);
+                if (pin !== undefined && pin !== hash) {
+                    throw new LogDataError(`conflicting log blockHash at height ${h}`);
+                }
+            }
+            return;
+        }
+        if (route.role === 'archive') {
+            // Cached pointers only, once per distinct height — trusted when
+            // absent; never a by-number resolve (reserved for primary below).
+            for (const [h, hash] of byHeight) {
+                const canon = await state.ctx.cachedCanonicalHashAt(h);
+                if (canon !== undefined && canon.toLowerCase() !== hash) {
+                    throw new LogDataError('log blockHash conflicts with canonical pointer');
+                }
+            }
+            return;
+        }
+        // Primary rows prove only against a canonical pointer: resolve every
+        // height the request memo lacks in one grouped call, then fail closed
+        // on unresolved heights — the fallback route can still prove.
+        const missing = [...byHeight.keys()].filter(h => !state.canonical.has(h));
+        if (missing.length > 0) {
+            const batch = state.ctx.canonicalHashesAt(missing);
+            for (const h of missing) {
+                // Per-height projection swallows batch rejection: un-awaited
+                // heights must not orphan a rejection.
+                state.canonical.set(h, batch.then(m => m.get(h), () => undefined));
+            }
+        }
+        for (const [h, hash] of byHeight) {
+            const canon = await state.canonical.get(h)!;
+            if (canon === undefined) {
+                throw new LogDataError('no canonical pointer for primary log data');
+            }
+            if (canon.toLowerCase() !== hash) {
+                throw new LogDataError('log blockHash conflicts with canonical pointer');
+            }
         }
     }
 
@@ -1028,8 +1084,10 @@ export class LogsService implements LogsHandler {
     }
 
     /**
-     * Volatile tail: single authoritative provider, terminal-height
-     * verification when the fetch needs more than one element, never durable.
+     * Volatile tail: single authoritative provider, never durable. Rows are
+     * verified only against task expectations, selector pins, and intra-child
+     * per-height hash agreement — never canonical pointers — so a mixed-fork
+     * child surfaces as a data fault.
      */
     private async fillVolatile(lo: number, hi: number, pf: ParsedFilter, state: RequestState): Promise<void> {
         const ctx = state.ctx;
@@ -1059,27 +1117,16 @@ export class LogsService implements LogsHandler {
             topics: pf.topics.length > 0 ? pf.topics : undefined,
         }));
 
-        for (let attempt = 0; attempt < 2; attempt++) {
-            const before = await this.canonicalAt(state, hi);
-            const result = await this.runTasks(ctx, state, base.map(t => ({ ...t })));
-            if (result.fatal) {
-                state.fatal ??= result.fatal;
-                return;
-            }
-            if (result.firstError) {
-                state.firstError ??= result.firstError;
-                return;
-            }
-            const after = await this.canonicalAt(state, hi);
-            const moved =
-                base.length > 1 && before !== undefined && after !== undefined && before !== after;
-            if (!moved) {
-                state.collected.push(...result.rows);
-                return;
-            }
-            // Terminal height changed fork mid-fetch: discard and retry once.
+        const result = await this.runTasks(ctx, state, base.map(t => ({ ...t })));
+        if (result.fatal) {
+            state.fatal ??= result.fatal;
+            return;
         }
-        state.firstError ??= { code: -32603, message: 'unstable volatile log view' };
+        if (result.firstError) {
+            state.firstError ??= result.firstError;
+            return;
+        }
+        state.collected.push(...result.rows);
     }
 
     /** Merge, dedupe, clip to the original bounds, apply the original filter. */
