@@ -1,0 +1,5 @@
+services:
+  super-rpc:
+    image: super-rpc:test
+    network_mode: host
+    ports: !reset []

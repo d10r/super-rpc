@@ -68,15 +68,14 @@ jobs:
         mkdir -p data
         chmod 777 data
 
-        # Prepare config
-        cp config.example.yaml config.yaml
-        
-        # Start using the image we just built (tagged super-rpc:test)
-        # We need to override the build in docker-compose to use our pre-built image
-        # OR just rely on compose building it again (it's fast with layer cache)
-        # Let's use compose to ensure environment consistency
-        docker compose up -d --build
-        
+        node test/docker-smoke.cjs &
+        for attempt in {1..30}; do
+          [ -s config.yaml ] && break
+          sleep 1
+        done
+        test -s config.yaml
+        docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --no-build
+
         echo "Waiting for service to be healthy..."
         for attempt in {1..30}; do
           if curl -fsS --max-time 5 http://localhost:4500/health |
@@ -89,7 +88,7 @@ jobs:
 
         echo "Running Integration Tests..."
         chmod +x ./scripts/test_rpc.sh
-        ./scripts/test_rpc.sh
+        STATE_BLOCK=0x80 LOG_FROM=0x64 LOG_TO=0x65 ./scripts/test_rpc.sh
 
     - name: Show Container Logs
       if: always()

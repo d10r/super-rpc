@@ -117,23 +117,18 @@ test_network() {
     # State call (latest)
     make_rpc_call "$NETWORK" "eth_getBalance" '["0x0000000000000000000000000000000000000000", "latest"]' 4
 
-    # Fallback / Archival Test (Block 15,000,000 -> 0xE4E1C0)
-    echo -e "  ${BLUE}[Archival Test]${NC} eth_getBalance (Block 15M): "
-    make_rpc_call "$NETWORK" "eth_getBalance" '["0x0000000000000000000000000000000000000000", "0xE4E1C0"]' 5
+    local BLOCK=${STATE_BLOCK:-0xE4E1C0} FROM=${LOG_FROM:-0x989680} TO=${LOG_TO:-0x989681}
+    # Fallback / Archival Test
+    echo -e "  ${BLUE}[Archival Test]${NC} eth_getBalance ($BLOCK): "
+    make_rpc_call "$NETWORK" "eth_getBalance" '["0x0000000000000000000000000000000000000000", "'"$BLOCK"'"]' 5
 
     # eth_getLogs Test
     echo -e "  ${BLUE}[GetLogs Test]${NC} eth_getLogs: "
-    # Base exercises archive logs. Sepolia may lack a route for block 10M.
-    local FROM=0x989680 TO=0x989681
-    if [[ "$NETWORK" == optimism-sepolia ]]; then
-        FROM=latest
-        TO=latest
-    fi
-    make_rpc_call "$NETWORK" "eth_getLogs" "$(printf '[{"fromBlock":"%s","toBlock":"%s","address":"0x0000000000000000000000000000000000000000"}]' "$FROM" "$TO")" 6
+    make_rpc_call "$NETWORK" "eth_getLogs" '[{"fromBlock":"'"$FROM"'","toBlock":"'"$TO"'", "address": "0x0000000000000000000000000000000000000000"}]' 6
 
-    # eth_call Test (Block 15M)
-    echo -e "  ${BLUE}[eth_call Test]${NC} eth_call (Block 15M): "
-    make_rpc_call "$NETWORK" "eth_call" '[{"to":"0x0000000000000000000000000000000000000000","data":"0x"}, "0xE4E1C0"]' 8
+    # eth_call Test ($BLOCK)
+    echo -e "  ${BLUE}[eth_call Test]${NC} eth_call ($BLOCK): "
+    make_rpc_call "$NETWORK" "eth_call" '[{"to":"0x0000000000000000000000000000000000000000","data":"0x"}, "'"$BLOCK"'"]' 8
 }
 
 test_network "base-mainnet"
