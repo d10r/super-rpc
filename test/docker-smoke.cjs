@@ -8,6 +8,10 @@ async function main() {
   const ids = { 'base-mainnet': 8453, 'optimism-sepolia': 11155420, 'scroll-mainnet': 534352 };
   for (const network of config.networks) {
     const chain = new Chain({ seed: ids[network.name] });
+    // An empty call to the zero address succeeds with empty return data.
+    const callAt = chain.callAt.bind(chain);
+    chain.callAt = (to, data, height) => to === "0x" + "0".repeat(40) && data === "0x"
+      ? { result: "0x" } : callAt(to, data, height);
     for (let i = 0; i < 512; i++) chain.mine();
     for (const role of ['primary', 'fallback']) {
       if (!network[role]) continue;
