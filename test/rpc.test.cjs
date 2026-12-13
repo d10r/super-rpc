@@ -1023,3 +1023,390 @@ test('finality: tag failure keeps snapshot; unsupported tag uses depth; null anc
   assert.equal(tr4.snapshot, undefined, 'expired snapshot must not be exposed');
 });
 
+// ------------------------------------------- optimistic hash-addressed routing
+// Hash-addressed reads (eth_getBlockByHash, {blockHash} state/receipts) take
+// the optimistic lane: durable index + recent-header memory first, then
+// primary-first verbatim-hash serving with fully validated replies. The
+// canonical authority is consulted only for certification/evidence buys —
+// never as a pre-resolver — and unfinalized serves are a zero-archive fast
+// path. Nothing above F may reach the durable tier.
+
+const { DatabaseSync } = require('node:sqlite');
+// Read-only row count against the live WAL database (concurrent readers OK).
+function dbCount(dbPath, sql, args = []) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return Number(Object.values(db.prepare(sql).get(...args))[0]); }
+  finally { db.close(); }
+}
+// Sum a Prometheus counter's samples whose labels all match `want`.
+function promValue(text, name, want) {
+  let sum = 0;
+  for (const line of text.split('\n')) {
+    if (!line.startsWith(name + '{')) continue;
+    const m = Object.fromEntries(
+      [...line.slice(line.indexOf('{') + 1, line.indexOf('}')).matchAll(/(\w+)="([^"]*)"/g)]
+        .map(x => [x[1], x[2]]));
+    if (Object.entries(want).every(([k, v]) => m[k] === v)) sum += Number(line.slice(line.lastIndexOf(' ') + 1));
+  }
+  return sum;
+}
+
+test('optimistic hash lane: unfinalized block/receipts served by primary only; nothing durable above F', { timeout: 120000 }, async (t) => {
+  const w = await mkWorld();
+  t.after(() => w.cleanup());
+  const { chain, primary, archive } = w;
+  await settle([primary, archive]);
+  const Fh = chain.finalizedHeight();
+  const tip = [...chain.blocks].reverse().find(b => unqty(b.number) > Fh && b.transactions.length > 0);
+  assert.ok(tip, 'need a nonempty unfinalized block');
+
+  primary.reset(); archive.reset();
+  // near-head by-hash block read: verbatim hash + fullTx to primary, exactly once
+  const r1 = await expect(t, w, 'eth_getBlockByHash', [tip.hash, true]);
+  assert.equal(lc(r1.json.result.hash), lc(tip.hash));
+  assert.equal(typeof r1.json.result.transactions[0], 'object', 'fullTx must return tx objects');
+  const hashCalls = methodCalls(primary, 'eth_getBlockByHash');
+  assert.equal(hashCalls.length, 1, 'unfinalized by-hash read must hit primary exactly once');
+  assert.deepEqual(hashCalls[0].params, [tip.hash, true], 'hash + fullTx forwarded verbatim');
+  assert.equal(archive.calls, 0, 'unfinalized hash serve must take the zero-archive path');
+
+  // {blockHash} receipts at the same unfinalized height: primary serves, the
+  // tx-set evidence comes from the header memory (no archive consultation)
+  const r2 = await expect(t, w, 'eth_getBlockReceipts', [{ blockHash: tip.hash }]);
+  assert.equal(r2.json.result.length, tip.transactions.length);
+  const rcCalls = methodCalls(primary, 'eth_getBlockReceipts');
+  assert.equal(rcCalls.length, 1, 'near-head receipts must hit primary exactly once');
+  assert.deepEqual(rcCalls[0].params[0], { blockHash: tip.hash }, 'EIP-1898 object selector preferred');
+  assert.equal(archive.calls, 0, 'receipt validation must use header memory, not the archive');
+
+  // a repeat is served again by primary — unfinalized data is never a
+  // durable hit
+  const r3 = await expect(t, w, 'eth_getBlockByHash', [tip.hash, true]);
+  assert.ok(r3.json.result);
+  assert.equal(methodCalls(primary, 'eth_getBlockByHash').length, 2, 'unfinalized reads must never be durable hits');
+  assert.equal(archive.calls, 0);
+
+  // the durable tier must hold nothing above F anywhere
+  assert.equal(dbCount(w.svc.dbPath, 'SELECT COUNT(*) c FROM point_results WHERE dep_height > ?', [Fh]), 0,
+    'no durable point rows above F');
+  assert.equal(dbCount(w.svc.dbPath, 'SELECT COUNT(*) c FROM canonical_headers WHERE height > ?', [Fh]), 0,
+    'no canonical header rows above F');
+});
+
+test('optimistic hash lane: primary miss/prune/empty faults fall back immediately to archive', { timeout: 120000 }, async (t) => {
+  const w = await mkWorld();
+  t.after(() => w.cleanup());
+  const { chain, primary, archive } = w;
+  await settle([primary, archive]);
+  const Fh = chain.finalizedHeight();
+  const tip = [...chain.blocks].reverse().find(b => unqty(b.number) > Fh && b.transactions.length > 0);
+  assert.ok(tip, 'need a nonempty unfinalized block');
+  const n = unqty(tip.number);
+
+  // healthy baseline also seeds the recent-header memory for this hash
+  await expect(t, w, 'eth_getBlockByHash', [tip.hash, false]);
+
+  // (a) primary answers null for a block that exists -> archive supplies it
+  const orig = primary._dispatch.bind(primary);
+  primary._dispatch = (m, p) => (m === 'eth_getBlockByHash' ? null : orig(m, p));
+  primary.reset(); archive.reset();
+  const ra = await expect(t, w, 'eth_getBlockByHash', [tip.hash, true]);
+  assert.equal(lc(ra.json.result.hash), lc(tip.hash));
+  assert.equal(ra.json.result.transactions.length, tip.transactions.length, 'complete payload must come from archive');
+  assert.equal(methodCalls(archive, 'eth_getBlockByHash').length, 1, 'primary miss must fall back to archive');
+  primary._dispatch = orig;
+
+  // (a2) wrong-hash payload on primary -> invalid data -> archive serves the
+  // real block
+  const decoy = chain.block(n - 1);
+  primary._dispatch = (m, p) => (m === 'eth_getBlockByHash' ? F.renderBlock(decoy, p[1] === true) : orig(m, p));
+  primary.reset(); archive.reset();
+  const rw = await expect(t, w, 'eth_getBlockByHash', [tip.hash, true]);
+  assert.equal(lc(rw.json.result.hash), lc(tip.hash), 'wrong-hash payload must be rejected');
+  assert.equal(methodCalls(archive, 'eth_getBlockByHash').length, 1, 'invalid primary payload must fall back');
+  primary._dispatch = orig;
+
+  // (b) explicit pruning error on the same hash -> immediate fallback
+  primary.floors.blocks = n + 1;
+  primary.reset(); archive.reset();
+  const rb = await expect(t, w, 'eth_getBlockByHash', [tip.hash, true]);
+  assert.equal(lc(rb.json.result.hash), lc(tip.hash));
+  assert.equal(rb.json.result.transactions.length, tip.transactions.length);
+  assert.ok(methodCalls(archive, 'eth_getBlockByHash').length >= 1, 'pruned primary must fall back to archive');
+  primary.floors.blocks = null;
+
+  // (c) [] receipts for a nonempty block -> invalid payload -> archive
+  // supplies the complete list
+  primary.receiptsFault = { emptyFor: [n] };
+  primary.reset(); archive.reset();
+  const rc = await expect(t, w, 'eth_getBlockReceipts', [{ blockHash: tip.hash }]);
+  assert.equal(rc.json.result.length, tip.transactions.length);
+  assert.ok(methodCalls(archive, 'eth_getBlockReceipts').length >= 1,
+    'empty-for-nonempty receipts must fall back to archive');
+  primary.receiptsFault = null;
+
+  // (d) selector descent on the hash lane: a primary that rejects the
+  // EIP-1898 object form but accepts the bare hash gets it inside the same
+  // request (a number is never substituted for an unfinalized hash)
+  const origRc = primary._dispatch.bind(primary);
+  primary._dispatch = (m, p) => (m === 'eth_getBlockReceipts' && p[0] && typeof p[0] === 'object'
+    ? { __error: true, code: -32602, message: 'blockHash selector not supported' }
+    : origRc(m, p));
+  primary.reset(); archive.reset();
+  const rc2 = await expect(t, w, 'eth_getBlockReceipts', [{ blockHash: tip.hash }]);
+  assert.equal(rc2.json.result.length, tip.transactions.length);
+  const rc2calls = methodCalls(primary, 'eth_getBlockReceipts').map(e => e.params[0]);
+  assert.deepEqual(rc2calls.map(s => typeof s === 'object' ? 'obj' : 'str'), ['obj', 'str'],
+    'unsupported object spelling must descend to the bare hash');
+  assert.equal(rc2calls.at(-1), lc(tip.hash), 'bare hash spelling carries the verbatim hash');
+  // the learned bare-hash form is used directly on a fresh unfinalized target
+  const tip2 = [...chain.blocks].reverse().find(b => unqty(b.number) > Fh && unqty(b.number) !== n && b.transactions.length > 0);
+  assert.ok(tip2, 'need a second nonempty unfinalized block');
+  primary.reset();
+  const rc3 = await expect(t, w, 'eth_getBlockReceipts', [{ blockHash: tip2.hash }]);
+  assert.equal(rc3.json.result.length, tip2.transactions.length);
+  assert.deepEqual(methodCalls(primary, 'eth_getBlockReceipts').map(e => e.params[0]), [lc(tip2.hash)],
+    'learned bare-hash spelling must be used directly');
+  primary._dispatch = origRc;
+
+  // (e) hash unknown to both providers -> authoritative null, never durable
+  const unknown = F.sha256hex('no-such-block');
+  primary.reset(); archive.reset();
+  const ru = await expect(t, w, 'eth_getBlockByHash', [unknown, true]);
+  assert.equal(ru.json.result, null, 'unknown hash must be authoritative null');
+  assert.ok(methodCalls(primary, 'eth_getBlockByHash').length >= 1, 'optimistic primary attempt expected');
+  assert.ok(methodCalls(archive, 'eth_getBlockByHash').length >= 1, 'authority absence verdict expected');
+
+  // (f) an empty receipt list that cannot be verified fails closed — never
+  // served as success
+  primary.receiptsFault = { emptyFor: [n] };
+  archive.offline = true;
+  primary.reset(); archive.reset();
+  const rf = await w.rpc.call('eth_getBlockReceipts', [{ blockHash: tip.hash }]);
+  assert.ok(rf.json.error, 'unverifiable empty receipts must fail closed, not serve []');
+  archive.offline = false; primary.receiptsFault = null;
+
+  assert.equal(dbCount(w.svc.dbPath, 'SELECT COUNT(*) c FROM point_results WHERE dep_height > ?', [Fh]), 0,
+    'no durable point rows above F');
+});
+
+// ---------------------------------------------------------------- archive_only
+// archive_only is the opt-out for primaries with unsafe historical logs: no
+// log-retention probes, no canary rounds, no floor/pin evidence — the logs
+// capability stays unknown and ineligible while every other capability still
+// probes and finality still advances.
+test('archive_only: zero log probes/canaries on both providers; logs evidence stays null and ineligible', { timeout: 120000 }, async (t) => {
+  const w = await mkWorld({ net: { primaryLogsMode: 'archive_only', primaryLogsFromBlock: 42 } });
+  t.after(() => w.cleanup());
+  const { primary, archive } = w;
+  await settle([primary, archive]);
+
+  // drive refresh cycles until the other capabilities have proven evidence —
+  // that same window must show zero upstream eth_getLogs traffic of any kind
+  let n;
+  for (let i = 0; i < 40; i++) {
+    await w.svc.inner.proxy.refresh();
+    n = await netHealth(w);
+    const wm = n && n.watermarks;
+    if (wm && typeof wm.blocks.earliest === 'number' &&
+        typeof wm.receipts.earliest === 'number' && typeof wm.state.earliest === 'number') break;
+  }
+  assert.ok(n && n.watermarks && typeof n.watermarks.blocks.earliest === 'number',
+    'non-log capabilities must still probe under archive_only');
+  assert.equal(typeof n.watermarks.receipts.earliest, 'number');
+  assert.equal(typeof n.watermarks.state.earliest, 'number');
+
+  // logs: never probed, never canaried — no getLogs on EITHER provider, no
+  // seeded evidence, no eligibility (the configured fromBlock pin is inert)
+  assert.equal(methodCalls(primary, 'eth_getLogs').length, 0, 'archive_only must issue no log probes/canaries on primary');
+  assert.equal(methodCalls(archive, 'eth_getLogs').length, 0, 'archive_only must issue no log probes/canaries on archive');
+  assert.equal(n.watermarks.logs.status, 'unknown');
+  assert.equal(n.watermarks.logs.earliest, undefined);
+  assert.equal(n.watermarks.logs.floor, -1, 'log floor stays at genesis-1 (untouched)');
+  assert.equal(n.primaryLogsFloor, null, 'primary log floor stays unbound (Infinity serializes as null)');
+  assert.equal(n.eligibleForPrimaryLogs, false);
+
+  // finality and other routing are unaffected
+  assert.ok(n.finality && typeof n.finality.F === 'number', 'finality must advance normally');
+  const r = await expect(t, w, 'eth_getLogs', [{ fromBlock: qty(0), toBlock: qty(n.finality.F), address: STATIC.cfa }]);
+  assert.ok(Array.isArray(r.json.result));
+  assert.equal(methodCalls(primary, 'eth_getLogs').length, 0,
+    'historical client logs stay on the archive under archive_only');
+});
+
+// ------------------------------------------------- internal upstream metrics
+// rpc_internal_upstream_elements_total accounts internal/background traffic
+// per attempt by role/purpose; the legacy client-facing rpc_requests_total
+// must count only client-issued elements.
+test('prometheus: internal probe/finality traffic counted by role+purpose; legacy client metric unchanged', { timeout: 120000 }, async (t) => {
+  const metricsPort = await freePort();
+  const w = await mkWorld({ server: { metricsPort } });
+  t.after(() => w.cleanup());
+  const { primary, archive, rpc } = w;
+  await settle([primary, archive]);
+
+  // a couple of client calls for the legacy series
+  await rpc.call('eth_blockNumber', []);
+  await rpc.call('eth_chainId', []);
+  // a finalized numeric block read forces a deterministic internal
+  // 'resolve' element (canonicalHashAt on the authority)
+  await rpc.call('eth_getBlockByNumber', [qty(w.F() - 2), false]);
+  const clientCalls = rpc.sent;
+
+  for (let i = 0; i < 3; i++) await w.svc.inner.proxy.refresh();
+  const text = await (await fetch(`http://127.0.0.1:${metricsPort}/metrics`)).text();
+
+  // internal counter: probe/finality purposes appear, tagged by v1 role
+  // vocabulary (archive -> fallback)
+  assert.ok(promValue(text, 'rpc_internal_upstream_elements_total', { network: 't', role: 'primary', purpose: 'probe', outcome: 'ok' }) > 0,
+    'primary-side capability probes must be counted');
+  assert.ok(promValue(text, 'rpc_internal_upstream_elements_total', { network: 't', role: 'fallback' }) > 0,
+    'archive-side internal traffic must be counted as fallback');
+  assert.ok(promValue(text, 'rpc_internal_upstream_elements_total', { network: 't', purpose: 'finality' }) > 0,
+    'finality refresh traffic must be counted');
+  assert.ok(promValue(text, 'rpc_internal_upstream_elements_total', { network: 't', purpose: 'probe' }) > 0,
+    'probe traffic must be counted under purpose=probe');
+  assert.ok(promValue(text, 'rpc_internal_upstream_elements_total', { network: 't', purpose: 'bootstrap', method: 'eth_chainId' }) > 0,
+    'bootstrap identity probes must be counted');
+  assert.ok(promValue(text, 'rpc_internal_upstream_elements_total', { network: 't', purpose: 'resolve', method: 'eth_getBlockByNumber' }) > 0,
+    'canonical-hash resolution traffic must be counted under purpose=resolve');
+
+  // client-facing counter: contains the client element, excludes internal
+  // probe/finality/resolve traffic entirely
+  assert.equal(promValue(text, 'rpc_upstream_elements_total', { network: 't', method: 'eth_blockNumber' }), 1,
+    'client eth_blockNumber element must be counted');
+  assert.equal(promValue(text, 'rpc_upstream_elements_total', { network: 't', method: 'eth_getBlockByNumber' }), 1,
+    'client eth_getBlockByNumber element must be counted');
+  assert.equal(promValue(text, 'rpc_upstream_elements_total', { network: 't' }), 2,
+    'internal probe/finality/resolve traffic must not appear in rpc_upstream_elements_total');
+
+  // legacy metric: exactly the client calls issued, nothing internal
+  assert.equal(promValue(text, 'rpc_requests_total', { network: 't' }), clientCalls,
+    'rpc_requests_total must count only client-issued elements');
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('rpc_requests_total{')) continue;
+    assert.ok(/method="(eth_blockNumber|eth_chainId|eth_getBlockByNumber)"/.test(line),
+      `internal traffic must not leak into rpc_requests_total: ${line}`);
+  }
+});
+
+
+test('optimistic hash lane: finalized known-hash miss on primary falls to archive by-hash in one call', { timeout: 120000 }, async (t) => {
+  const w = await mkWorld();
+  t.after(() => w.cleanup());
+  const { chain, primary, archive } = w;
+  const Fh = chain.finalizedHeight();
+  const blk = chain.block(Fh - 5);
+  assert.ok(blk && blk.transactions.length > 0, 'need a nonempty finalized block');
+
+  // converge the blocks watermark so the primary leads at this height
+  let n;
+  for (let i = 0; i < 40; i++) {
+    await w.svc.inner.proxy.refresh();
+    n = await netHealth(w);
+    if (n && n.watermarks && typeof n.watermarks.blocks.earliest === 'number' &&
+        unqty(blk.number) >= n.watermarks.blocks.earliest) break;
+  }
+  assert.ok(n && n.watermarks && typeof n.watermarks.blocks.earliest === 'number' &&
+    unqty(blk.number) >= n.watermarks.blocks.earliest,
+    'blocks watermark must cover the test height');
+
+  // seed the durable canonical index via a numeric read
+  await expect(t, w, 'eth_getBlockByNumber', [blk.number, false]);
+
+  // primary misses a KNOWN canonical hash: the archive must fetch by the exact
+  // hash verbatim (fullTx flag intact) — one data call, then serve the block
+  const orig = primary._dispatch.bind(primary);
+  primary._dispatch = (m, p) => (m === 'eth_getBlockByHash' ? null : orig(m, p));
+  primary.reset(); archive.reset();
+  const r = await expect(t, w, 'eth_getBlockByHash', [blk.hash, true]);
+  assert.equal(lc(r.json.result.hash), lc(blk.hash));
+  assert.equal(r.json.result.transactions.length, blk.transactions.length, 'complete payload must come from archive');
+  const bhCalls = methodCalls(archive, 'eth_getBlockByHash');
+  assert.equal(bhCalls.length, 1, 'archive must fetch the exact hash exactly once');
+  assert.deepEqual(bhCalls[0].params, [blk.hash, true], 'verbatim hash + fullTx flag forwarded');
+  primary._dispatch = orig;
+
+  // the verified fill admitted durable: a repeat is a pure hit
+  primary.reset(); archive.reset();
+  const r2 = await expect(t, w, 'eth_getBlockByHash', [blk.hash, true]);
+  assert.ok(r2.json.result);
+  assert.equal(upCalls(primary, archive), 0, 'repeat must hit the durable point row');
+});
+
+test('optimistic hash lane: requireCanonical is never satisfied by an unverified primary', { timeout: 120000 }, async (t) => {
+  const built = buildChain(11, BLOCKS);
+  const removed = built.chain.reorg(4);   // near-tip orphans; finalized region untouched
+  assert.ok(removed.length > 0);
+  const orphan = removed[0];
+  const w = await mkWorld({ chain: built.chain, dyn: built.dyn });
+  t.after(() => w.cleanup());
+  const { chain, primary, archive } = w;
+  await settle([primary, archive]);
+
+  // canonical-but-unfinalized hash + requireCanonical: the authority resolves
+  // canonicality first, then the primary may serve — flag forwarded verbatim
+  const tip = chain.blocks[chain.blocks.length - 1];
+  const r1 = await expect(t, w, 'eth_getBalance', [STATIC.resolver, { blockHash: tip.hash, requireCanonical: true }]);
+  assert.ok(!r1.json.error);
+  const served = methodCalls(primary, 'eth_getBalance').at(-1);
+  assert.ok(served, 'verified primary may serve a canonical hash read');
+  assert.deepEqual(served.params[1], { blockHash: lc(tip.hash), requireCanonical: true },
+    'requireCanonical must reach the serving upstream verbatim');
+
+  // orphan hash: the unverified primary must never see it — canonicality
+  // resolution on the authority proves 'orphan', so the authority's own
+  // hash-query semantics are forwarded verbatim
+  primary.reset(); archive.reset();
+  const r2 = await expect(t, w, 'eth_getBlockReceipts', [{ blockHash: orphan.hash, requireCanonical: true }]);
+  assert.ok(Array.isArray(r2.json.result));
+  assert.equal(primary.log.filter(e => JSON.stringify(e.params).includes(lc(orphan.hash).slice(2))).length, 0,
+    'unverified primary must never see a requireCanonical read');
+  const arcRc = methodCalls(archive, 'eth_getBlockReceipts').at(-1);
+  assert.ok(arcRc, 'authority must serve the orphan hash verbatim');
+  assert.equal(arcRc.params[0].blockHash, lc(orphan.hash));
+});
+
+test('reorg orphan: warmed tip hash keeps hash semantics; no durable row aliases the new fork', { timeout: 120000 }, async (t) => {
+  const w = await mkWorld();
+  t.after(() => w.cleanup());
+  const { chain, primary, archive } = w;
+  await settle([primary, archive]);
+  const oldTip = chain.blocks[chain.blocks.length - 1];
+  const oldHeight = unqty(oldTip.number);
+  // warm the exact old tip through the hash lane (lands in header memory,
+  // never durable — it is above F)
+  const warm = await expect(t, w, 'eth_getBlockByHash', [oldTip.hash, false]);
+  assert.equal(lc(warm.json.result.hash), lc(oldTip.hash));
+
+  // reorg the tip, then advance until the orphaned height is finalized under
+  // the NEW fork; a cached tip must never promote to canonical afterwards
+  chain.reorg(2, { mutate: true });
+  while (chain.finalizedHeight() < oldHeight) chain.mine();
+  await w.svc.inner.proxy.refresh();
+  const Fh2 = chain.finalizedHeight();
+  assert.ok(oldHeight <= Fh2, 'orphaned height must be finalized now');
+
+  // the fixture retains the orphan block: hash semantics return the OLD block
+  const r2 = await expect(t, w, 'eth_getBlockByHash', [oldTip.hash, true]);
+  assert.equal(lc(r2.json.result.hash), lc(oldTip.hash), 'orphan hash must return the old block');
+  assert.equal(r2.json.result.transactions.length, oldTip.transactions.length);
+
+  // receipts must not alias the new fork: the result is the accurate old
+  // receipt set (pinned to the orphan hash) or an error — never new-fork data
+  const rr = await expect(t, w, 'eth_getBlockReceipts', [{ blockHash: oldTip.hash }]);
+  assert.ok(Array.isArray(rr.json.result));
+  assert.equal(rr.json.result.length, oldTip.transactions.length);
+  for (const rec of rr.json.result) {
+    assert.equal(lc(rec.blockHash), lc(oldTip.hash), 'receipts must not alias the new fork');
+  }
+
+  // the orphan hash must exist nowhere in the durable tier: a cached near-tip
+  // pointer can never be promoted to finalized canonicality by F advancing
+  const hex = lc(oldTip.hash).slice(2).toUpperCase();
+  assert.equal(dbCount(w.svc.dbPath, 'SELECT COUNT(*) c FROM canonical_headers WHERE hex(hash) = ?', [hex]), 0,
+    'orphan hash must never enter canonical_headers');
+  assert.equal(dbCount(w.svc.dbPath,
+    'SELECT COUNT(*) c FROM point_results WHERE dep_hash IS NOT NULL AND hex(dep_hash) = ?', [hex]), 0,
+    'orphan hash must never be durable-admitted');
+});

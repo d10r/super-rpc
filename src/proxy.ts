@@ -72,6 +72,28 @@ const CAP_FOR: Record<string, Capability> = {
 
 const VOLATILE_TTL_MS = 4_000;
 const TXLIST_CACHE_MAX = 4096;
+const MEM_HEADER_MAX = 8192;
+
+// Bounded recent-header memory (never durable): populated from every observed
+// by-number/by-hash block reply, volatile heights included. `canonical` marks
+// entries learned from the authority's canonical (by-number) view or an
+// explicit hash-verification; `finalized` is stronger — canonical AND already
+// at/below F when observed, so later F-advancement can never masquerade a
+// since-reorged tip block as finalized evidence. Non-canonical entries are
+// routing hints and near-head receipt evidence only — they can never feed
+// canonicalTxs or durable admission.
+interface MemHeader {
+    height: number;
+    hash: string;
+    parentHash: string;
+    txCount: number;        // -1 when the observed payload carried no tx list
+    txHashes?: string[];
+    // txHashes came from an authority reply or a completeness-verified payload
+    txsTrusted?: boolean;
+    seenAt: number;
+    canonical: boolean;
+    finalized: boolean;
+}
 
 interface StoredPoint {
     result: unknown;
@@ -175,6 +197,8 @@ interface NetState {
     metaMode?: 'finalized' | 'depth';
     // actual net_version as answered upstream (not derivable from chainId)
     netVersion?: string;
+    // bounded recent-header memory: hash -> observed block header
+    memHeaders: Map<string, MemHeader>;
     // small recent tx-list cache for receipt/tx validation (canonical only)
     txLists: Map<string, { height: number; hash: string; txs: string[] }>;
     // last time an upstream head observation advanced (head-age metric)
@@ -302,6 +326,12 @@ export class ProxyService {
                     timeoutMs: this.serverOpts.upstreamTimeoutMs,
                     maxSockets: this.serverOpts.maxSockets,
                     maxBatch: this.serverOpts.maxBatchSize,
+                    // internal-RPC accounting: sendRpc elements report per
+                    // purpose/attempt; role label uses the v1 source
+                    // vocabulary (archive -> fallback, sole -> primary)
+                    onElement: ev => this.metrics.internalUpstreamElement?.(
+                        cfg.name, role === 'archive' ? 'fallback' : 'primary',
+                        ev.purpose, metricMethod(ev.method), ev.outcome),
                 });
             let primary: Upstream | undefined;
             let archive: Upstream | undefined;
@@ -332,7 +362,7 @@ export class ProxyService {
             const net: NetState = {
                 cfg, primary, archive, auth, generation: 0, logEpoch: 0,
                 wms, ready: false, anchored: false, metaOk: true, metaF: 0, metaHash: '',
-                txLists: new Map(), headAt: Date.now(), primaryHeadAt: 0,
+                txLists: new Map(), memHeaders: new Map(), headAt: Date.now(), primaryHeadAt: 0,
             };
             this.nets.set(cfg.name, net);
         }
@@ -399,7 +429,7 @@ export class ProxyService {
             u.sendRpc([
                 { method: 'eth_chainId' },
                 { method: 'eth_getBlockByNumber', params: ['0x' + genesis.toString(16), false] },
-            ]).catch((): RpcReply[] => [synthError({ kind: 'transport', fallback: true, splittable: false, terminal: false }),
+            ], 'bootstrap').catch((): RpcReply[] => [synthError({ kind: 'transport', fallback: true, splittable: false, terminal: false }),
                                         synthError({ kind: 'transport', fallback: true, splittable: false, terminal: false })])));
 
         const auth = net.auth;
@@ -450,7 +480,7 @@ export class ProxyService {
         }
 
         net.fin = new FinalityTracker({
-            sendAuth: auth.sendRpc,
+            sendAuth: calls => auth.sendRpc(calls, 'finality'),
             chainId: authChainId,
             genesis,
             depthOverride: net.cfg.finalityBlocks,
@@ -500,7 +530,7 @@ export class ProxyService {
         }
         const [r] = await primary.sendRpc([
             { method: 'eth_getBlockByNumber', params: ['0x' + snap.F.toString(16), false] },
-        ]).catch((): RpcReply[] => []);
+        ], 'anchor').catch((): RpcReply[] => []);
         const ref = r && !isRpcError(r) ? parseBlockRef(r.result) : undefined;
         if (!ref || ref.height !== snap.F) {
             net.anchored = false;
@@ -519,6 +549,9 @@ export class ProxyService {
         }
         net.anchored = true;
         net.wms?.setPrimaryUsable(true);
+        // the anchor proof doubles as canonical finalized evidence for the
+        // recent-header memory (hash verified against the snapshot)
+        if (!isRpcError(r!)) this.noteHeader(net, r!.result, { canonical: true, gen: net.generation });
     }
 
 
@@ -582,7 +615,7 @@ export class ProxyService {
     private async pollHeads(net: NetState): Promise<void> {
         for (const u of [net.auth, net.primary].filter((u, i, a): u is Upstream => !!u && a.indexOf(u) === i)) {
             if (!u || u.quarantined) continue;
-            const [r] = await u.sendRpc([{ method: 'eth_blockNumber' }]).catch(() => [] as RpcReply[]);
+            const [r] = await u.sendRpc([{ method: 'eth_blockNumber' }], 'head').catch(() => [] as RpcReply[]);
             if (r && !isRpcError(r)) {
                 const h = parseQuantityToNumber(r.result);
                 if (h !== undefined && u.head !== h) {
@@ -794,6 +827,13 @@ export class ProxyService {
         if (v.txHash) {
             return this.txLookup(net, gen, call, v, batch);
         }
+        // explicitly hash-addressed calls take the optimistic hash lane:
+        // durable/memory resolution, primary-first verbatim-hash serving
+        if (v.selector?.kind === 'hash') {
+            const ns0 = this.pointNs(net);
+            return this.singleflight(net, `h:${gen}:${ns0}:${call.method}:${v.key}@${v.selector.hash}`,
+                () => this.hashPoint(net, gen, call, v, v.selector as { kind: 'hash'; hash: string; requireCanonical: boolean }, batch));
+        }
         const snap = net.fin?.snapshot;
         const res = await this.resolveSelector(net, v.selector, snap?.F);
         if (res.volatile) {
@@ -804,7 +844,14 @@ export class ProxyService {
             return this.volatileFetch(net, call, batch, { authorityOnly: res.authorityOnly, noCache: !latestTag });
         }
         const { height, hash } = res.finalized!;
+        return this.durableRead(net, gen, call, v, height, hash, batch);
+    }
 
+    // Resolved canonical <=F read: durable hit check, then a singleflighted
+    // validated fill. Also the tail of the optimistic hash path once a hash
+    // proves canonical-finalized.
+    private async durableRead(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
+        height: number, hash: string, batch: Batch): Promise<RpcReply> {
         if (!DURABLE.has(call.method)) {
             return this.volatileFetch(net, call, batch, {});
         }
@@ -834,8 +881,15 @@ export class ProxyService {
         const dual = !!(net.primary && net.archive && net.primary !== net.archive);
         const F = net.fin?.snapshot?.F;
         const candidates: Upstream[] = [];
+        // explicit hash selectors use the verified floor (earliest)
+        // comparison — not the numeric route gate — since the hash pins
+        // the exact block and bad-span/unknown-evidence vetoes don't apply
+        const earliest = net.wms!.state()[cap].earliest;
+        const retentionOk = v.selector!.kind === 'hash'
+            ? (earliest === undefined || height >= earliest)
+            : net.wms!.route(cap, height, F!) === 'primary';
         if (dual && net.anchored && !net.primary!.quarantined && !net.primary!.coolingDown &&
-            F !== undefined && net.wms!.route(cap, height, F) === 'primary') {
+            F !== undefined && retentionOk) {
             candidates.push(net.primary!);
         }
         candidates.push(dual ? net.archive! : net.auth);
@@ -849,10 +903,16 @@ export class ProxyService {
             const forms = this.selectorForms(up, call.method);
             let reply: RpcReply | undefined;
             for (const form of forms) {
-                if (form === 'number' && v.selector!.kind === 'hash' &&
+                // A bare-number spelling on the AUTHORITY needs no
+                // certification — its numeric view IS the canonical target;
+                // any other provider must re-verify the fresh mapping first.
+                if (form === 'number' && v.selector!.kind === 'hash' && up.role === 'primary' &&
                     !(await this.certifiedNumberSelector(net, height, hash))) {
                     continue; // hash->number needs a FRESH canonical mapping
                 }
+                // exact requested selector spelling — a hash-addressed call
+                // forwards its hash verbatim; only non-hash selectors are
+                // rewritten to the resolved canonical target
                 const params = v.params.slice();
                 params[v.selectorIndex ?? params.length - 1] = selectorWire(v.selector!, { height, hash }, form);
                 reply = await batch.enqueue(up, { method: call.method, params });
@@ -896,7 +956,9 @@ export class ProxyService {
             const cls = classifyReply(reply)!;
             if (cls.terminal) {
                 if (cls.kind === 'revert') return { error: reply.error }; // propagate real reverts verbatim
-                return reply;
+                // explicit-hash reads: a primary terminal error still falls
+                // through to the archive (numeric selectors unchanged)
+                if (!(v.selector!.kind === 'hash' && up.role === 'primary')) return reply;
             }
             // retention evidence comes only from the provider the watermarks
             // describe — an authority failure must never move primary bounds
@@ -904,6 +966,410 @@ export class ProxyService {
             lastErr = reply.error;
         }
         return rpcError(ERR.UNAVAILABLE, lastErr?.message ?? 'no complete result available');
+    }
+
+    // --------------------------------------------------- hash-addressed reads
+
+    // Record a block reply in the bounded recent-header memory. `canonical`
+    // marks authority-proven canonicality (its by-number view or an explicit
+    // verification); `trusted` marks an authoritative or completeness-verified
+    // tx list. Memory hints are epoch-stamped: data produced under an older
+    // generation never publishes into a newer one, and weaker observations
+    // never downgrade stronger ones.
+    private noteHeader(net: NetState, block: unknown,
+        meta: { canonical?: boolean; trusted?: boolean; gen: number }): void {
+        if (net.generation !== meta.gen) return;
+        const ref = parseBlockRef(block);
+        if (!ref) return;
+        const txs = blockTxHashes(block);
+        const prev = net.memHeaders.get(ref.hash);
+        const F = net.fin?.snapshot?.F;
+        const canonical = meta.canonical === true || prev?.canonical === true;
+        // a weaker unverified payload never overwrites verified
+        // height/parent/membership evidence
+        const weaker = meta.canonical !== true && meta.trusted !== true;
+        const keep = weaker && prev !== undefined && (prev.canonical || prev.txsTrusted === true);
+        const e: MemHeader = {
+            height: keep ? prev.height : ref.height,
+            hash: ref.hash,
+            parentHash: keep ? prev.parentHash : ref.parentHash,
+            txCount: keep ? prev.txCount : (txs ? txs.length : (prev?.txCount ?? -1)),
+            txHashes: keep ? prev.txHashes : (txs ?? prev?.txHashes),
+            txsTrusted: keep ? prev.txsTrusted : (txs ? meta.trusted === true : prev?.txsTrusted),
+            seenAt: Date.now(),
+            canonical,
+            // 'finalized' requires a FRESH canonical proof at a height already
+            // <= F, or a prior finalized proof at the same height — later F
+            // advancement can never promote a since-reorged tip orphan into
+            // finalized evidence
+            finalized: (meta.canonical === true && F !== undefined && ref.height <= F)
+                || (prev?.finalized === true && prev.height === ref.height),
+        };
+        net.memHeaders.delete(ref.hash);
+        if (net.memHeaders.size >= MEM_HEADER_MAX) {
+            const k = net.memHeaders.keys().next().value;
+            if (k !== undefined) net.memHeaders.delete(k);
+        }
+        net.memHeaders.set(ref.hash, e);
+    }
+
+    // Explicitly hash-addressed reads: eth_getBlockByHash,
+    // eth_getBlockTransactionCountByHash, hash/bare-hash eth_getBlockReceipts
+    // and {blockHash}-style state calls. Resolution consults the durable
+    // canonical index plus the recent-header memory — no authority
+    // pre-resolution on the hot path. Verified canonical <=F resolves to the
+    // durable path; everything else routes optimistically primary-first.
+    private async hashPoint(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
+        sel: { kind: 'hash'; hash: string; requireCanonical: boolean }, batch: Batch): Promise<RpcReply> {
+        const hash = sel.hash;
+        const F = net.metaOk ? net.fin?.snapshot?.F : undefined;
+        const ns = this.pointNs(net);
+        const mem = net.memHeaders.get(hash);
+        // fast path: when the recent header already places the block above F
+        // (or no snapshot exists) no valid durable row can exist — skip the
+        // SQLite round trips entirely (head block->receipts workload)
+        const skipDb = !net.metaOk || (mem !== undefined && (F === undefined || mem.height > F));
+        const durable = skipDb ? undefined
+            : await this.db.headerGet(ns, { hash }).catch(() => undefined);
+        const height = durable?.height ?? mem?.height;
+        // canonicality strong enough to satisfy requireCanonical and to carry
+        // durable decisions without an upstream call: the durable index or a
+        // memory entry observed canonical at/below F
+        let canonicalVerified = !!durable || mem?.finalized === true;
+        let resolvedHeight = durable?.height ?? (mem?.finalized ? mem.height : undefined);
+        if (sel.requireCanonical && !canonicalVerified) {
+            // requireCanonical is never satisfied by an unverified primary:
+            // resolve canonicality on the authority first. A proven orphan or
+            // unknown hash keeps the authority's hash-query semantics.
+            const r = await this.resolveBlockHash(net, hash);
+            if (r.kind === 'orphan' || r.kind === 'unknown') {
+                return this.volatileFetch(net, call, batch, { authorityOnly: true, noCache: true });
+            }
+            canonicalVerified = true;
+            resolvedHeight ??= r.height;
+        }
+
+        if (resolvedHeight !== undefined && F !== undefined && resolvedHeight <= F && DURABLE.has(call.method)) {
+            return this.durableRead(net, gen, call, v, resolvedHeight, hash, batch);
+        }
+        return this.hashOptimistic(net, gen, call, v, sel,
+            { height: resolvedHeight ?? height, canonical: canonicalVerified }, batch);
+    }
+
+    // Optimistic primary-first hash routing. The verbatim hash selector is
+    // sent to a healthy anchored primary at ANY height — no distance cutoff;
+    // a KNOWN height below the capability's watermark (or inside a bad span)
+    // keeps it on the authority. Replies are hash/shape-validated and fall
+    // back immediately on miss/error/timeout/wrong payload; only a verified
+    // canonical <=F result admits durable. Unfinalized serving takes the
+    // zero-archive fast path — no extra lookup buys the answer.
+    private async hashOptimistic(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
+        sel: { kind: 'hash'; hash: string; requireCanonical: boolean },
+        ctx: { height?: number; canonical: boolean }, batch: Batch): Promise<RpcReply> {
+        const cap = CAP_FOR[call.method] ?? 'blocks';
+        const F = net.fin?.snapshot?.F;
+        const dual = !!(net.primary && net.archive && net.primary !== net.archive);
+        const candidates: Upstream[] = [];
+        // Explicit hash selectors pin the exact block — eligibility is the
+        // verified floor alone (a KNOWN height below `earliest` stays on the
+        // authority), never the numeric route gate / bad-span bitmap.
+        const earliest = net.wms!.state()[cap].earliest;
+        if (dual && net.anchored && !net.primary!.quarantined && !net.primary!.coolingDown &&
+            (ctx.height === undefined || earliest === undefined || ctx.height >= earliest)) {
+            candidates.push(net.primary!);
+        }
+        candidates.push(dual ? net.archive! : net.auth);
+
+        let lastErr: RpcErrorShape | undefined;
+        let lazyDone = false;
+        for (const up of candidates) {
+            const forms = this.hashSelectorForms(up, call.method);
+            let reply: RpcReply | undefined;
+            for (const form of forms) {
+                // Downgrading {blockHash,requireCanonical} to a bare
+                // hash/number drops the flag the provider would enforce —
+                // only allowed once canonicality is verified.
+                if (form !== 'eip1898' && sel.requireCanonical && !ctx.canonical) break;
+                if (form === 'number') {
+                    // known-above-F or no-snapshot lanes can never legitimize
+                    // a numeric substitute — skip BEFORE buying any lookup
+                    if (F === undefined || (ctx.height !== undefined && ctx.height > F)) continue;
+                    // Numeric substitution is only valid for a verified
+                    // canonical <=F block — never on unfinalized/orphan/
+                    // unverified lanes. When durable+memory resolution had
+                    // nothing (unknown hash reaching a number-only provider
+                    // after its hash spellings proved unsupported), lazily
+                    // resolve height + fresh canonical proof on the
+                    // authority, once per request.
+                    if (!lazyDone && (ctx.height === undefined || !ctx.canonical)) {
+                        lazyDone = true;
+                        const r = await this.resolveBlockHash(net, sel.hash);
+                        if ((r.kind === 'finalized' || r.kind === 'canonical') && r.height !== undefined) {
+                            ctx.height = r.height;
+                            ctx.canonical = true;
+                        }
+                    }
+                    if (ctx.height === undefined || !ctx.canonical ||
+                        F === undefined || ctx.height > F) continue;
+                    if (!(await this.certifiedNumberSelector(net, ctx.height, sel.hash))) continue;
+                }
+                const params = v.params.slice();
+                params[v.selectorIndex ?? 0] = this.hashWireSelector(sel, form, ctx.height);
+                reply = await batch.enqueue(up, { method: call.method, params });
+                const c0 = isRpcError(reply) ? classifyReply(reply) : undefined;
+                const unsupported = !!c0 &&
+                    (c0.kind === 'unsupported_selector' || c0.kind === 'invalid_request');
+                if (!unsupported) {
+                    this.learnSelectorForm(up, call.method, form);
+                    break;
+                }
+                reply = undefined;
+            }
+            if (!reply) {
+                lastErr = { code: ERR.UNAVAILABLE, message: 'no supported selector spelling' };
+                continue;
+            }
+            if (isRpcError(reply)) {
+                const cls = classifyReply(reply)!;
+                // a terminal error on the AUTHORITY is authoritative — on
+                // the primary it still falls through to the archive
+                if (cls.terminal && up === net.auth) return reply;
+                if (up.role === 'primary') net.wms?.noteError(cap, cls, ctx.height);
+                lastErr = reply.error;
+                continue; // immediate fallback
+            }
+            const check = await this.checkHashReply(net, gen, call.method, sel, ctx, v, reply.result, up === net.auth);
+            if (check.verdict === 'ok') {
+                const h = check.canonicalHeight;
+                if (DURABLE.has(call.method) && net.metaOk && net.generation === gen &&
+                    h !== undefined && F !== undefined && h <= F) {
+                    const key = `${v.key}@${sel.hash}`;
+                    const value: StoredPoint = { result: reply.result, height: h, hash: sel.hash };
+                    await this.db.pointPut(this.pointNs(net), call.method, key, value).catch(() => undefined);
+                }
+                return reply;
+            }
+            if (check.verdict === 'miss') {
+                // the authority's miss is the authoritative absence verdict
+                if (up === net.auth) return reply;
+                if (up.role === 'primary' && ctx.height !== undefined && F !== undefined && ctx.height <= F) {
+                    net.wms?.noteFailedSpan(cap, ctx.height, ctx.height);
+                }
+                lastErr = { code: ERR.UNAVAILABLE, message: 'block unavailable' };
+                continue;
+            }
+            if (check.verdict === 'bad') {
+                if (up.role === 'primary') {
+                    const hn = check.height ?? ctx.height;
+                    if (hn !== undefined) net.wms?.noteFailedSpan(cap, hn, hn);
+                }
+                lastErr = { code: ERR.UNAVAILABLE, message: 'invalid upstream data' };
+                continue;
+            }
+            // inconclusive: an unverifiable primary answer is never used.
+            // Receipts fail closed on every upstream (an unverified array
+            // must never leak); other methods keep the authority's reply
+            // as the best-available passthrough.
+            if (up.role !== 'primary' && call.method !== 'eth_getBlockReceipts') return reply;
+            lastErr = { code: ERR.UNAVAILABLE, message: 'inconclusive upstream data' };
+        }
+        return rpcError(ERR.UNAVAILABLE, lastErr?.message ?? 'no upstream could serve the block');
+    }
+
+    // Selector spellings for a hash-addressed call on the volatile lane.
+    // Hash-only methods pin the bare hash; everything else descends
+    // eip1898 -> hash -> number (learned form first, same learning rule as
+    // the durable path).
+    private hashSelectorForms(up: Upstream, method: string): SelectorForm[] {
+        if (method === 'eth_getBlockByHash' || method === 'eth_getBlockTransactionCountByHash') {
+            return ['hash'];
+        }
+        const order: SelectorForm[] = ['eip1898', 'hash'];
+        const learned = method === 'eth_getBlockReceipts'
+            ? (up.receiptsForm ?? 'eip1898')
+            : (this.stateForms.get(up) ?? 'eip1898');
+        // 'number' always last on the optimistic lane (unlike the durable
+        // path's learned-first rule): its lazy resolution may buy an
+        // authority lookup, so compatible hash forms must be tried first
+        return [...(learned !== 'number' && order.includes(learned) ? [learned] : []),
+                ...order.filter(f => f !== learned), 'number'];
+    }
+
+    private hashWireSelector(sel: { hash: string; requireCanonical: boolean },
+        form: SelectorForm, height?: number): unknown {
+        if (form === 'number') return '0x' + (height ?? 0).toString(16);
+        if (form === 'hash') return sel.hash;
+        const w: Record<string, unknown> = { blockHash: sel.hash };
+        if (sel.requireCanonical) w.requireCanonical = true;
+        return w;
+    }
+
+    // Validate one candidate's reply on the optimistic hash lane.
+    // 'ok' serves; canonicalHeight is set only when the result is proven
+    // canonical at a durable-eligible height (durable index, finalized
+    // memory entry, or a fresh authority by-number verification — the same
+    // call that supplies authoritative tx membership). 'miss' is an
+    // authoritative-absence candidate (null); 'bad' is invalid data;
+    // 'inconclusive' means the answer cannot be verified right now.
+    private async checkHashReply(net: NetState, gen: number, method: string,
+        sel: { hash: string; requireCanonical: boolean },
+        ctx: { height?: number; canonical: boolean }, v: NormalizedCall,
+        result: unknown, fromAuthority: boolean):
+        Promise<{ verdict: 'ok' | 'miss' | 'bad' | 'inconclusive'; canonicalHeight?: number; height?: number }> {
+        const F = net.fin?.snapshot?.F;
+
+        if (BLOCK_METHODS.has(method)) {
+            if (result === null) return { verdict: 'miss' };
+            const ref = parseBlockRef(result);
+            if (!ref || ref.hash !== sel.hash) return { verdict: 'bad' };
+            if (ctx.height !== undefined && ref.height !== ctx.height) return { verdict: 'bad' };
+            const txs = blockTxList(result);
+            if (!txs) return { verdict: 'bad' };
+            const wantFull = v.params[1] === true;
+            if (wantFull) {
+                if (!txs.every(t => t && typeof t === 'object' &&
+                    typeof (t as Record<string, unknown>).hash === 'string')) return { verdict: 'bad' };
+            } else if (!txs.every(t => typeof t === 'string')) return { verdict: 'bad' };
+            // observed header feeds the memory — canonical flag arrives via
+            // the verification step below (never from the served payload)
+            this.noteHeader(net, result, { gen });
+            // canonical proof is only needed when the block could admit
+            // durable — an above-F read takes the zero-archive fast path
+            let canon = (ctx.canonical || net.memHeaders.get(sel.hash)?.finalized === true) &&
+                F !== undefined && ref.height <= F;
+            if (!canon && net.metaOk && F !== undefined && ref.height <= F) {
+                // only a possibly-durable height buys the verification call;
+                // it doubles as the authoritative membership source
+                canon = (await this.canonicalHashAt(net, ref.height)) === sel.hash;
+            }
+            if (!canon) return { verdict: 'ok' }; // volatile serve — never durable
+            // canonical proven: keep full-body completeness against the
+            // authoritative tx list before any durable admission
+            const canonTxs = await this.canonicalTxs(net, sel.hash, ref.height);
+            if (!canonTxs) return { verdict: 'inconclusive' };
+            if (txs.length !== canonTxs.length ||
+                !txs.every((t, i) => {
+                    const h0 = wantFull && t && typeof t === 'object'
+                        ? (t as Record<string, unknown>).hash : t;
+                    return typeof h0 === 'string' && h0.toLowerCase() === canonTxs[i];
+                })) return { verdict: 'bad', height: ref.height };
+            this.noteHeader(net, result, { canonical: true, trusted: true, gen });
+            return { verdict: 'ok', canonicalHeight: ref.height };
+        }
+
+        if (method === 'eth_getBlockTransactionCountByHash') {
+            if (result === null) return { verdict: 'miss' };
+            const q = parseQuantityToNumber(result);
+            if (q === undefined) return { verdict: 'bad' };
+            const tc = net.memHeaders.get(sel.hash)?.txCount;
+            if (tc !== undefined && tc >= 0 && q !== tc) return { verdict: 'bad' };
+            return { verdict: 'ok' };
+        }
+
+        if (method === 'eth_getBlockReceipts') {
+            if (result === null) return { verdict: 'miss' };
+            if (!Array.isArray(result)) return { verdict: 'bad' };
+            let ev = await this.receiptsEvidence(net, gen, sel.hash, ctx);
+            if (!ev) return { verdict: 'inconclusive' };
+            let verdict = this.checkReceiptsArray(result, sel.hash, ev);
+            if (!ev.trusted && verdict !== 'ok') {
+                // an untrusted near-head hint may approve but never condemn:
+                // a primary mismatch falls straight through to the archive;
+                // only the authority's own reply justifies buying real
+                // evidence and re-checking
+                if (!fromAuthority) return { verdict: 'inconclusive', height: ev.height };
+                const ev2 = await this.receiptsEvidence(net, gen, sel.hash, ctx, true);
+                if (ev2) { verdict = this.checkReceiptsArray(result, sel.hash, ev2); ev = ev2; }
+            }
+            if (verdict !== 'ok') return { verdict, height: ev.height };
+            return { verdict: 'ok', canonicalHeight: ev.durableCanon ? ev.height : undefined };
+        }
+
+        // state-shaped results (DURABLE_STATE + volatile state selectors):
+        // shape check only — a wrong value can't be proven; canonicality was
+        // already enforced by the selector spelling / pre-verification.
+        if (result === null) return { verdict: 'bad' };
+        if (typeof result !== 'string' || !result.startsWith('0x')) return { verdict: 'bad' };
+        const canon = ctx.canonical && ctx.height !== undefined && F !== undefined && ctx.height <= F;
+        return { verdict: 'ok', canonicalHeight: canon ? ctx.height : undefined };
+    }
+
+    // Evidence used to validate a block-receipts reply on the hash lane:
+    // durable canonical header + authority membership, canonical memory
+    // entries, then — near-head only — a recent non-authoritative memory
+    // entry (the zero-extra-RPC path), and finally an authority by-hash
+    // header fetch. `durableCanon` marks evidence that also proves the block
+    // canonical <=F.
+    private async receiptsEvidence(net: NetState, gen: number, hash: string,
+        ctx: { height?: number; canonical: boolean }, trustedOnly = false):
+        Promise<{ height: number; txCount: number; txHashes?: string[]; trusted: boolean; durableCanon: boolean } | undefined> {
+        const F = net.fin?.snapshot?.F;
+        const durable = net.metaOk
+            ? await this.db.headerGet(this.pointNs(net), { hash }).catch(() => undefined)
+            : undefined;
+        if (durable) {
+            const txs = await this.canonicalTxs(net, hash, durable.height);
+            if (txs) return { height: durable.height, txCount: txs.length, txHashes: txs, trusted: true, durableCanon: true };
+            return undefined; // durable row but the authority view is unavailable now
+        }
+        const mem = net.memHeaders.get(hash);
+        if (mem?.canonical && mem.txsTrusted && mem.txHashes && mem.height === (ctx.height ?? mem.height)) {
+            let durableCanon = mem.finalized;
+            if (!durableCanon && net.metaOk && F !== undefined && mem.height <= F) {
+                durableCanon = (await this.canonicalHashAt(net, mem.height)) === hash;
+            }
+            return { height: mem.height, txCount: mem.txHashes.length, txHashes: mem.txHashes, trusted: true, durableCanon };
+        }
+        if (!trustedOnly && mem && mem.txCount >= 0 && (F === undefined || mem.height > F)) {
+            // recent non-authoritative near-head hint: usable evidence for
+            // volatile receipts — hash-bound content cannot masquerade, and
+            // it is never durable/canonical proof
+            return { height: mem.height, txCount: mem.txCount, txHashes: mem.txHashes, trusted: false, durableCanon: false };
+        }
+        const [reply] = await net.auth.sendRpc([
+            { method: 'eth_getBlockByHash', params: [hash, false] },
+        ], 'resolve').catch((): RpcReply[] => []);
+        if (!reply || isRpcError(reply) || reply.result === null) return undefined;
+        const ref = parseBlockRef(reply.result);
+        if (!ref || ref.hash !== hash) return undefined;
+        this.noteHeader(net, reply.result, { trusted: true, gen });
+        const txs = blockTxHashes(reply.result);
+        let durableCanon = false;
+        if (net.metaOk && F !== undefined && ref.height <= F) {
+            durableCanon = (await this.canonicalHashAt(net, ref.height)) === hash;
+        }
+        return { height: ref.height, txCount: txs?.length ?? -1, txHashes: txs, trusted: true, durableCanon };
+    }
+
+    // Strict receipt-list check against header evidence: array shape, every
+    // receipt pinned to the requested block hash/height, unique transaction
+    // hashes, exact count, and membership/index agreement with the known tx
+    // set. An empty list is trusted only with positive zero-tx evidence.
+    private checkReceiptsArray(result: unknown[], hash: string,
+        ev: { height: number; txCount: number; txHashes?: string[] }): 'ok' | 'bad' | 'inconclusive' {
+        if (ev.txCount < 0) return 'inconclusive'; // no count evidence
+        if (result.length !== ev.txCount) return 'bad';
+        const expect = ev.txHashes; // exact ordered expected list when known
+        const seen = new Set<string>();
+        for (let i = 0; i < result.length; i++) {
+            const r = result[i];
+            if (!r || typeof r !== 'object') return 'bad';
+            const o = r as Record<string, unknown>;
+            const th = typeof o.transactionHash === 'string' ? o.transactionHash.toLowerCase() : '';
+            if (th.length !== 66) return 'bad';
+            if (expect) {
+                // ordered membership + index — mirrors validatePoint
+                if (expect[i] !== th) return 'bad';
+                if (parseQuantityToNumber(o.transactionIndex) !== i) return 'bad';
+            }
+            // uniqueness is unconditional — the expected tx list itself is
+            // not guaranteed unique
+            if (seen.has(th)) return 'bad';
+            seen.add(th);
+            if (typeof o.blockHash !== 'string' || o.blockHash.toLowerCase() !== hash) return 'bad';
+            if (parseQuantityToNumber(o.blockNumber) !== ev.height) return 'bad';
+        }
+        return 'ok';
     }
 
     // Selector spellings to try for a resolved canonical target, preferred
@@ -938,15 +1404,15 @@ export class ProxyService {
             up.supportsEip1898 = form === 'eip1898';
         }
     }
-
     // A hash selector may only be sent as a bare number when the authority
     // FRESHLY confirms that height still maps to that hash — a cached pointer
     // could pin a pre-reorg mapping and silently serve a different block.
     private async certifiedNumberSelector(net: NetState, height: number, hash: string): Promise<boolean> {
         const [r] = await net.auth.sendRpc([
             { method: 'eth_getBlockByNumber', params: ['0x' + height.toString(16), false] },
-        ]).catch((): RpcReply[] => []);
+        ], 'resolve').catch((): RpcReply[] => []);
         const ref = r && !isRpcError(r) ? parseBlockRef(r.result) : undefined;
+        if (r && !isRpcError(r)) this.noteHeader(net, r.result, { canonical: true, trusted: true, gen: net.generation });
         return !!ref && ref.height === height && ref.hash === hash;
     }
 
@@ -959,7 +1425,7 @@ export class ProxyService {
         if (h && h.height === height) return h.hash;
         const [reply] = await net.auth.sendRpc([
             { method: 'eth_getBlockByNumber', params: ['0x' + height.toString(16), false] },
-        ]).catch((): RpcReply[] => []);
+        ], 'resolve').catch((): RpcReply[] => []);
         if (!reply || isRpcError(reply) || reply.result === null) return undefined;
         const blk = parseBlockRef(reply.result);
         if (!blk || blk.height !== height) return undefined;
@@ -968,6 +1434,7 @@ export class ProxyService {
         // authority lookup for the same block
         const txs = blockTxHashes(reply.result);
         if (txs) this.stashTxList(net, blk.height, blk.hash, txs);
+        this.noteHeader(net, reply.result, { canonical: true, trusted: true, gen: net.generation });
         // only FINALIZED heights may persist: an unfinalized header committed
         // now could become stale-finalized after a tip reorg
         if (net.metaOk && F !== undefined && height <= F) {
@@ -986,12 +1453,24 @@ export class ProxyService {
         if (known) {
             return { kind: F !== undefined && known.height <= F ? 'finalized' : 'canonical', height: known.height };
         }
+        // a CANONICAL memory entry (learned from the authority's by-number
+        // view or an explicit verification) already classifies the hash —
+        // 'finalized' only when it was observed at/below F; a merely
+        // canonical-above-F entry stays a hint (later F advancement cannot
+        // promote it past a possible tip reorg)
+        const mem = net.memHeaders.get(hash);
+        if (mem?.canonical) {
+            return { kind: mem.finalized ? 'finalized' : 'canonical', height: mem.height };
+        }
         const [reply] = await net.auth.sendRpc([
             { method: 'eth_getBlockByHash', params: [hash, false] },
-        ]).catch((): RpcReply[] => []);
+        ], 'resolve').catch((): RpcReply[] => []);
         if (!reply || isRpcError(reply) || reply.result === null) return { kind: 'unknown' };
         const blk = parseBlockRef(reply.result);
         if (!blk || blk.hash !== hash) return { kind: 'unknown' };
+        // observed but NOT yet canonical — a by-hash hit proves existence
+        // and height, never canonicality
+        this.noteHeader(net, reply.result, { trusted: true, gen: net.generation });
         const canon = await this.canonicalHashAt(net, blk.height);
         if (canon !== hash) return { kind: 'orphan', height: blk.height };
         return { kind: F !== undefined && blk.height <= F ? 'finalized' : 'canonical', height: blk.height };
@@ -1025,6 +1504,9 @@ export class ProxyService {
                 return { volatile: true };
             }
             case 'hash': {
+                // callPoint diverts hash selectors to hashPoint before
+                // resolution — this branch only runs if that ordering ever
+                // changes; conservative authority semantics stay the default
                 const r = await this.resolveBlockHash(net, sel.hash);
                 if (r.kind === 'finalized' && r.height !== undefined) {
                     return { finalized: { height: r.height, hash: sel.hash } };
@@ -1078,7 +1560,18 @@ export class ProxyService {
             let last: RpcReply = rpcError(ERR.UNAVAILABLE, 'no upstream');
             for (const up of candidates) {
                 const r = await batch.enqueue(up, call);
-                if (!isRpcError(r)) return r;
+                if (!isRpcError(r)) {
+                    // every observed block feeds the recent-header memory;
+                    // only the authority's by-number view is canonical evidence
+                    if (BLOCK_METHODS.has(call.method) && r.result !== null) {
+                        this.noteHeader(net, r.result, {
+                            canonical: up === net.auth && call.method === 'eth_getBlockByNumber',
+                            trusted: up === net.auth,
+                            gen: net.generation,
+                        });
+                    }
+                    return r;
+                }
                 const cls = classifyReply(r)!;
                 if (cls.terminal) return r;
                 this.metrics.fallback?.(net.cfg.name, metricMethod(call.method), cls.kind);
@@ -1248,20 +1741,33 @@ export class ProxyService {
 
     private async canonicalTxs(net: NetState, hash: string, height: number): Promise<string[] | undefined> {
         const cached = net.txLists.get(hash);
-        if (cached) { net.txLists.delete(hash); net.txLists.set(hash, cached); return cached.txs; }
+        if (cached && cached.height === height) { net.txLists.delete(hash); net.txLists.set(hash, cached); return cached.txs; }
+        // a canonical memory entry whose tx list was authority-sourced or
+        // completeness-verified is a trusted canonical tx list — NON-
+        // canonical/untrusted memory entries (e.g. primary by-hash/by-number
+        // observations) can never masquerade here
+        const mem = net.memHeaders.get(hash);
+        if (mem?.canonical && mem.txsTrusted === true && mem.txHashes && mem.height === height) {
+            net.memHeaders.delete(hash); net.memHeaders.set(hash, mem); // LRU refresh
+            return mem.txHashes;
+        }
         // namespace/generation sampled BEFORE the upstream await — a reorg
         // mid-flight must not let this reply publish under a newer epoch
         const gen0 = net.generation;
         const ns0 = this.pointNs(net);
+        // authoritative by-number fetch: one call re-verifies canonicality at
+        // the resolved height AND yields the membership list — no duplicate
+        // by-hash lookup
         const [reply] = await net.auth.sendRpc([
-            { method: 'eth_getBlockByHash', params: [hash, false] },
-        ]).catch((): RpcReply[] => []);
+            { method: 'eth_getBlockByNumber', params: ['0x' + height.toString(16), false] },
+        ], 'resolve').catch((): RpcReply[] => []);
         if (!reply || isRpcError(reply)) return undefined;
         const blk = parseBlockRef(reply.result);
         if (!blk || blk.height !== height || blk.hash !== hash) return undefined;
         const txs = blockTxHashes(reply.result);
         if (!txs) return undefined;
         this.stashTxList(net, height, hash, txs);
+        this.noteHeader(net, reply.result, { canonical: true, trusted: true, gen: gen0 });
         // the authority block reply already proved this header — persist it
         // (same gate as the BLOCK_METHODS validate path)
         const F = net.fin?.snapshot?.F;
@@ -1309,6 +1815,9 @@ export class ProxyService {
                 // was sampled in — never a newer post-reorg epoch
                 await this.db.headerPut(this.pointNs(net), { height, hash, parentHash: ref.parentHash }).catch(() => undefined);
             }
+            // proven canonical AND (for non-authority payloads) completeness-
+            // verified — a trusted memory entry for later hash-routing
+            this.noteHeader(net, result, { canonical: true, trusted: true, gen });
             return 'ok';
         }
         if (method === 'eth_getBlockReceipts') {
@@ -1318,10 +1827,15 @@ export class ProxyService {
             const txs = await this.canonicalTxs(net, hash, height);
             if (!txs) return 'inconclusive';
             if (result.length !== txs.length) return 'bad';
+            const seen = new Set<string>();
             for (let i = 0; i < result.length; i++) {
                 const r = result[i] as Record<string, unknown>;
                 const th = typeof r?.transactionHash === 'string' ? r.transactionHash.toLowerCase() : '';
-                if (th !== txs[i] || parseQuantityToNumber(r?.transactionIndex) !== i) return 'bad';
+                // the canonical tx list is not guaranteed unique — duplicate
+                // hashes in the reply are always invalid
+                if (th !== txs[i] || seen.has(th)) return 'bad';
+                seen.add(th);
+                if (parseQuantityToNumber(r?.transactionIndex) !== i) return 'bad';
                 if (parseQuantityToNumber(r?.blockNumber) !== height) return 'bad';
                 if (typeof r?.blockHash !== 'string' || r.blockHash.toLowerCase() !== hash) return 'bad';
             }
@@ -1485,10 +1999,12 @@ export class ProxyService {
         }
         if (t === 'latest' || t === 'safe' || t === 'pending') {
             const up = net.archive ?? net.primary;
-            const [reply] = await up!.sendRpc([{ method: 'eth_getBlockByNumber', params: [t, false] }]);
+            const [reply] = await up!.sendRpc([{ method: 'eth_getBlockByNumber', params: [t, false] }], 'resolve');
             if (isRpcError(reply)) throw new Error('tag unresolvable upstream');
             const ref = parseBlockRef(reply.result);
             if (!ref) throw new Error('tag unresolvable');
+            // resolved on the authority — a canonical recent-header entry
+            this.noteHeader(net, reply.result, { canonical: true, trusted: true, gen: net.generation });
             return { height: ref.height, hash: ref.hash };
         }
         throw new Error(`unresolvable tag '${tag}'`);
@@ -1503,8 +2019,14 @@ export class ProxyService {
         const snap = net.fin?.snapshot;
         if (!snap) return;
         const F = snap.F;
+        // archive_only is a deliberate opt-out of primary log reads: log-
+        // retention probes and canaries never run (other capabilities
+        // unaffected); the watermark scheduler vetoes them too — this is the
+        // defensive proxy-side guard.
+        const noLogProbes = net.cfg.primaryLogsMode === 'archive_only';
 
         for (const cap of ['logs', 'blocks', 'receipts', 'state'] as Capability[]) {
+            if (cap === 'logs' && noLogProbes) continue;
             for (let s = 0; s < net.wms!.probeBudgetPerRound(); s++) {
                 const h = net.wms!.nextProbe(cap, F);
                 if (h === undefined) break;
@@ -1518,23 +2040,28 @@ export class ProxyService {
             }
         }
 
-        const heights = net.wms!.canaryHeights(F);
-        if (heights.length > 0) {
-            const verdicts = await Promise.all(heights.map(h => this.logCanary(net, h)));
-            net.wms!.noteCanaryRound(verdicts);
-            for (const v of verdicts) this.metrics.probe?.(net.cfg.name, 'logs', v.verdict);
+        if (!noLogProbes) {
+            const heights = net.wms!.canaryHeights(F);
+            if (heights.length > 0) {
+                const verdicts = await Promise.all(heights.map(h => this.logCanary(net, h)));
+                net.wms!.noteCanaryRound(verdicts);
+                for (const v of verdicts) this.metrics.probe?.(net.cfg.name, 'logs', v.verdict);
+            }
         }
     }
 
     private async probe(net: NetState, cap: Capability, h: number): Promise<'pass' | 'fail' | 'inconclusive'> {
+        // archive_only never runs log probes (probeRound also skips them —
+        // this is the defensive guard)
+        if (cap === 'logs' && net.cfg.primaryLogsMode === 'archive_only') return 'inconclusive';
         const primary = net.primary!;
         const archive = net.archive!;
         const hex = '0x' + h.toString(16);
         try {
             if (cap === 'blocks') {
                 const [a, b] = await Promise.all([
-                    primary.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }]),
-                    archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }]),
+                    primary.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }], 'probe'),
+                    archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }], 'probe'),
                 ]);
                 const pa = a[0], pb = b[0];
                 if (isRpcError(pb)) return 'inconclusive';
@@ -1556,7 +2083,7 @@ export class ProxyService {
             }
             if (cap === 'logs') {
                 const call = { method: 'eth_getLogs', params: [{ fromBlock: hex, toBlock: hex }] };
-                const [a, b] = await Promise.all([primary.sendRpc([call]), archive.sendRpc([call])]);
+                const [a, b] = await Promise.all([primary.sendRpc([call], 'probe'), archive.sendRpc([call], 'probe')]);
                 if (isRpcError(b[0])) return 'inconclusive';
                 if (isRpcError(a[0])) {
                     const c = classifyReply(a[0])!;
@@ -1575,13 +2102,14 @@ export class ProxyService {
                 return (a[0].result as unknown[]).length > 0 ? 'pass' : 'inconclusive';
             }
             if (cap === 'receipts') {
-                const [b] = await archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }]);
+                const [b] = await archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }], 'probe');
                 if (isRpcError(b)) return 'inconclusive';
+                this.noteHeader(net, b.result, { canonical: true, trusted: true, gen: net.generation });
                 const txs = blockTxHashes(b.result);
                 if (!txs || txs.length === 0) return 'inconclusive'; // zero-tx proves nothing
                 const form = primary.receiptsForm ?? 'eip1898';
                 const sel = form === 'number' ? hex : form === 'hash' ? blkHash(b.result) : { blockHash: blkHash(b.result) };
-                const [a] = await primary.sendRpc([{ method: 'eth_getBlockReceipts', params: [sel] }]);
+                const [a] = await primary.sendRpc([{ method: 'eth_getBlockReceipts', params: [sel] }], 'probe');
                 if (isRpcError(a)) {
                     const c = classifyReply(a)!;
                     if (c.kind === 'unsupported_method' || c.kind === 'unsupported_selector' || c.kind === 'invalid_request') {
@@ -1589,7 +2117,7 @@ export class ProxyService {
                         for (const alt of ['hash', 'number'] as const) {
                             if (alt === form) continue;
                             const sel2 = alt === 'number' ? hex : blkHash(b.result);
-                            const [r2] = await primary.sendRpc([{ method: 'eth_getBlockReceipts', params: [sel2] }]);
+                            const [r2] = await primary.sendRpc([{ method: 'eth_getBlockReceipts', params: [sel2] }], 'probe');
                             if (!isRpcError(r2)) { primary.receiptsForm = alt; return receiptsMatch(r2.result, txs, b.result) ? 'pass' : 'fail'; }
                         }
                         net.wms!.markUnsupported('receipts');
@@ -1601,12 +2129,13 @@ export class ProxyService {
                 return receiptsMatch(a.result, txs, b.result) ? 'pass' : 'fail';
             }
             // state: compare eth_getBalance of the block's coinbase at h
-            const [b] = await archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }]);
+            const [b] = await archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }], 'probe');
             if (isRpcError(b)) return 'inconclusive';
+            this.noteHeader(net, b.result, { canonical: true, trusted: true, gen: net.generation });
             const miner = blockMiner(b.result);
             if (!miner) return 'inconclusive';
             const call = { method: 'eth_getBalance', params: [miner, hex] };
-            const [a, c] = await Promise.all([primary.sendRpc([call]), archive.sendRpc([call])]);
+            const [a, c] = await Promise.all([primary.sendRpc([call], 'probe'), archive.sendRpc([call], 'probe')]);
             if (isRpcError(c[0])) return 'inconclusive';
             if (isRpcError(a[0])) {
                 const cls = classifyReply(a[0])!;
@@ -1626,20 +2155,24 @@ export class ProxyService {
     }
 
     private async logCanary(net: NetState, h: number): Promise<{ height: number; verdict: 'pass' | 'fail' | 'inconclusive' }> {
+        // archive_only never runs log canaries (probeRound also skips them —
+        // this is the defensive guard)
+        if (net.cfg.primaryLogsMode === 'archive_only') return { height: h, verdict: 'inconclusive' };
         const primary = net.primary!;
         const archive = net.archive!;
         const hex = '0x' + h.toString(16);
         try {
             // canonical block for tx-set verification
-            const [b] = await archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }]);
+            const [b] = await archive.sendRpc([{ method: 'eth_getBlockByNumber', params: [hex, false] }], 'probe');
             if (isRpcError(b)) return { height: h, verdict: 'inconclusive' };
+            this.noteHeader(net, b.result, { canonical: true, trusted: true, gen: net.generation });
             const txs = blockTxHashes(b.result);
             const bh = blkHash(b.result);
             if (!txs || !bh) return { height: h, verdict: 'inconclusive' };
 
-            // unfiltered logs must match archive exactly
             const call = { method: 'eth_getLogs', params: [{ fromBlock: hex, toBlock: hex }] };
-            const [la, lb] = await Promise.all([primary.sendRpc([call]), archive.sendRpc([call])]);
+            // unfiltered logs must match archive exactly
+            const [la, lb] = await Promise.all([primary.sendRpc([call], 'probe'), archive.sendRpc([call], 'probe')]);
             if (isRpcError(lb[0])) return { height: h, verdict: 'inconclusive' };
             if (isRpcError(la[0])) {
                 // a retention-classified canary failure also narrows the floor
@@ -1669,7 +2202,7 @@ export class ProxyService {
         const primary = net.primary!;
         const form = primary.receiptsForm ?? 'eip1898';
         const sel = form === 'number' ? hex : form === 'hash' ? bh : { blockHash: bh };
-        const [a] = await primary.sendRpc([{ method: 'eth_getBlockReceipts', params: [sel] }]).catch((): RpcReply[] => []);
+        const [a] = await primary.sendRpc([{ method: 'eth_getBlockReceipts', params: [sel] }], 'probe').catch((): RpcReply[] => []);
         if (a && !isRpcError(a)) {
             // exact raw count + unique hashes + index/block match — a deduped
             // membership check would pass [a,a,b] against [a,b]

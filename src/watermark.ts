@@ -198,8 +198,12 @@ export class Watermarks {
     }
 
     // Positive probe evidence below/around the edge. Positive probes never
-    // reopen 'non_monotonic' — only an explicit reset does.
+    // reopen 'non_monotonic' — only an explicit reset does. archive_only
+    // networks never run log-retention probes (nextProbe vetoes them); the
+    // guard here keeps stray calls from seeding a floor/earliest that would
+    // make primary log reads look eligible.
     noteProbe(cap: Capability, height: number, ok: boolean): void {
+        if (cap === 'logs' && this.cfg.primaryLogsMode === 'archive_only') return;
         const c = this.caps[cap];
         c.lastProbeAt = Date.now();
         if (ok) {
@@ -219,10 +223,15 @@ export class Watermarks {
     // came back inconclusive (sparse/empty samples that move neither bound)
     // are skipped via a bounded nearby scan inside the valid bracket so we
     // never propose the same midpoint forever. undefined when the bracket
-    // converged or the capability is irregular/unsupported.
+    // converged or the capability is irregular/unsupported. archive_only
+    // probes blocks/receipts/state but never logs: the mode is a deliberate
+    // opt-out of primary log reads, so the retention bracket (and any
+    // configured primaryLogsFromBlock pin) stays unprobed — logs keep no
+    // floor/earliest evidence and remain ineligible.
     nextProbe(cap: Capability, F: number): number | undefined {
         const c = this.caps[cap];
         if (!this.hasPrimary || c.status === 'unsupported' || c.status === 'non_monotonic') return undefined;
+        if (cap === 'logs' && this.cfg.primaryLogsMode === 'archive_only') return undefined;
         const lo = Math.max(c.floor + 1, this.cfg.genesisBlock);               // strictly above known-bad floor
         const hi = Math.min(c.earliest !== undefined ? c.earliest - 1 : F, F); // strictly below known-good earliest
         if (hi < lo) return undefined;
@@ -233,7 +242,9 @@ export class Watermarks {
     }
 
     // Mark an inconclusive probe sample so nextProbe advances past it.
+    // No-op for logs under archive_only (no log probe rounds ever run).
     noteProbeTried(cap: Capability, height: number): void {
+        if (cap === 'logs' && this.cfg.primaryLogsMode === 'archive_only') return;
         this.caps[cap].lastProbeAt = Date.now();
         let s = this.probeTried.get(cap);
         if (!s) this.probeTried.set(cap, s = new Set());
@@ -243,10 +254,11 @@ export class Watermarks {
     // Canary heights for the log capability: boundary, midpoint, near-head —
     // each expanded to a bounded nearby candidate so a persistently empty
     // target doesn't stall every round. Empty when a round ran recently and
-    // the gate is open.
+    // the gate is open, or under archive_only where primary logs are never
+    // admitted and canaries have nothing to verify.
     canaryHeights(F: number): number[] {
         const c = this.caps.logs;
-        if (!this.hasPrimary || c.status !== 'bounded' || c.earliest === undefined) return [];
+        if (!this.hasPrimary || this.cfg.primaryLogsMode === 'archive_only' || c.status !== 'bounded' || c.earliest === undefined) return [];
         if (this.canaryOpen && Date.now() - this.lastCanaryRoundAt < (this.cfg.primaryLogsCanaryRecheckMs ?? CANARY_RECHECK_MS)) return [];
         const e = c.earliest;
         const lo = Math.max(e, this.cfg.genesisBlock);

@@ -1,12 +1,31 @@
 import { Pool } from 'undici';
 import {
-    ClassifiedError, ERR, RpcCall, RpcReply, RpcSend,
-    classifyRpcError, classifyTransportError, rpcError,
+    ClassifiedError, ERR, RpcCall, RpcReply,
+    classifyRpcError, classifyTransportError, isRpcError, rpcError,
 } from './rpc';
 import { Logger } from './logger';
 
 export type UpstreamRole = 'primary' | 'archive' | 'sole';
 export type SelectorForm = 'eip1898' | 'hash' | 'number';
+
+// Why a sendRpc happened — the `purpose` label of
+// rpc_internal_upstream_elements_total. Bounded set: new call sites pick an
+// existing purpose or extend this union, never free-form strings.
+export type SendPurpose =
+    | 'internal'   // default: uncategorized internal send
+    | 'bootstrap'  // chain identity probes (chainId + genesis) at boot
+    | 'finality'   // FinalityTracker authority sends
+    | 'head'       // head polling
+    | 'anchor'     // finalized-anchor proof on the primary
+    | 'resolve'    // canonical hash/selector/tx-list resolution + validation
+    | 'probe';     // capability/retention probes
+
+// Per-element accounting event emitted for sendRpc traffic.
+export interface UpstreamElementEvent {
+    purpose: SendPurpose;
+    method: string;              // raw rpc method — bound via metricMethod() at the sink
+    outcome: 'ok' | 'error';
+}
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
@@ -28,6 +47,10 @@ export interface UpstreamOpts {
     timeoutMs?: number;
     maxSockets?: number;
     maxBatch?: number;   // max elements per upstream JSON-RPC array
+    // Called once per sendRpc element that was actually forwarded upstream.
+    // Cooldown short-circuits (open circuit / rate-limit hold) never reach
+    // the wire and are not reported. Wire to Metrics.internalUpstreamElement.
+    onElement?: (ev: UpstreamElementEvent) => void;
 }
 
 interface PostOk {
@@ -41,6 +64,7 @@ interface PostFail {
     ok: false;
     statusCode?: number;
     envelopeError: ClassifiedError;
+    attempted?: boolean;   // false = skipped before the request hit the wire
 }
 
 const MALFORMED: ClassifiedError = { kind: 'malformed', fallback: true, splittable: false, terminal: false };
@@ -63,6 +87,7 @@ export class Upstream {
     private readonly logger: Logger;
     private readonly timeoutMs: number;
     private maxBatch: number;
+    private readonly onElement?: (ev: UpstreamElementEvent) => void;
     private nextId = 1;
 
     // learned capabilities
@@ -90,6 +115,7 @@ export class Upstream {
             bodyTimeout: this.timeoutMs,
         });
         this.path = u.search ? `${u.pathname}${u.search}` : u.pathname;
+        this.onElement = opts?.onElement;
     }
 
     get circuitOpen(): boolean {
@@ -116,14 +142,29 @@ export class Upstream {
         return this.circuitOpen || Date.now() < this.rateLimitedUntil;
     }
 
-    // RpcSend facade used by the Logs module and internal probes.
-    readonly sendRpc: RpcSend = async (calls: RpcCall[]): Promise<RpcReply[]> => {
-        const res = await this.send(calls);
-        if (res.envelopeError) throw new Error(`upstream envelope failure: ${res.envelopeError.kind}`);
-        return res.replies;
-    };
+    // RpcSend facade used by the Logs module and internal probes. Compatible
+    // with RpcSend; the optional `purpose` tags each forwarded element-attempt
+    // on the internal upstream metric.
+    readonly sendRpc: (calls: RpcCall[], purpose?: SendPurpose) => Promise<RpcReply[]> =
+        async (calls: RpcCall[], purpose: SendPurpose = 'internal'): Promise<RpcReply[]> => {
+            const res = await this.send(calls, { purpose });
+            if (res.envelopeError) throw new Error(`upstream envelope failure: ${res.envelopeError.kind}`);
+            return res.replies;
+        };
 
-    async send(calls: RpcCall[], opts?: { timeoutMs?: number; maxBatch?: number; allowReplay?: boolean }): Promise<UpstreamResult> {
+    // Per-element accounting for one emitted envelope attempt. `replies`
+    // aligned with `calls` when the envelope was answered; undefined means the
+    // whole envelope failed, so every element counts as an error. No-op for
+    // purpose-less sends (client/log traffic is accounted by its callers).
+    private noteAttempt(calls: RpcCall[], replies: RpcReply[] | undefined, purpose: SendPurpose | undefined): void {
+        if (!this.onElement || !purpose) return;
+        for (let i = 0; i < calls.length; i++) {
+            const r = replies?.[i];
+            this.onElement({ purpose, method: calls[i].method, outcome: r && !isRpcError(r) ? 'ok' : 'error' });
+        }
+    }
+
+    async send(calls: RpcCall[], opts?: { timeoutMs?: number; maxBatch?: number; allowReplay?: boolean; purpose?: SendPurpose }): Promise<UpstreamResult> {
         if (calls.length === 0) return { replies: [] };
         const replies: RpcReply[] = new Array(calls.length);
 
@@ -149,7 +190,7 @@ export class Upstream {
         for (let i = 0; i < chunks.length; i += CHUNK_CONCURRENCY) {
             const group = chunks.slice(i, i + CHUNK_CONCURRENCY);
             const results = await Promise.all(group.map(c =>
-                this.sendChunk(c.calls, deadline, allowReplay).then(r => ({ c, r }))));
+                this.sendChunk(c.calls, deadline, allowReplay, opts?.purpose).then(r => ({ c, r }))));
             for (const { c, r } of results) {
                 for (let j = 0; j < c.calls.length; j++) replies[c.start + j] = r.replies[j];
                 if (r.envelopeError) anyEnvelopeError = r.envelopeError;
@@ -159,11 +200,18 @@ export class Upstream {
         return { replies, envelopeError: allFailed ? anyEnvelopeError : undefined };
     }
 
-    private async sendChunk(calls: RpcCall[], deadline: number, allowReplay: boolean): Promise<UpstreamResult> {
+    private async sendChunk(calls: RpcCall[], deadline: number, allowReplay: boolean, purpose?: SendPurpose): Promise<UpstreamResult> {
         if (calls.length > 1 && this.supportsBatch !== false && allowReplay) {
             const res = await this.post(calls, deadline);
             if (res.ok && Array.isArray(res.json)) {
-                return { replies: mapBatch(calls, res.ids, res.json), statusCode: res.statusCode };
+                const replies = mapBatch(calls, res.ids, res.json);
+                this.noteAttempt(calls, replies, purpose);
+                return { replies, statusCode: res.statusCode };
+            }
+            if (res.ok || res.attempted !== false) {
+                // the envelope reached the wire: every element was attempted
+                // and failed — count them, independently of any resend below
+                this.noteAttempt(calls, undefined, purpose);
             }
             if (res.ok) {
                 // HTTP 200 but not an array: server did not process the batch.
@@ -187,8 +235,11 @@ export class Upstream {
             const res = await this.post([calls[i]], deadline);
             if (res.ok) {
                 allFailed = false;
-                replies.push(pickReply(res.json, res.ids[0]));
+                const reply = pickReply(res.json, res.ids[0]);
+                this.noteAttempt([calls[i]], [reply], purpose);
+                replies.push(reply);
             } else {
+                if (res.attempted !== false) this.noteAttempt([calls[i]], undefined, purpose);
                 envErr = res.envelopeError;
                 replies.push(synthError(res.envelopeError ?? TRANSPORT));
             }
@@ -209,7 +260,7 @@ export class Upstream {
         const body = JSON.stringify(wire.length === 1 ? wire[0] : wire);
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
-            return { ok: false, envelopeError: TIMEOUT };
+            return { ok: false, envelopeError: TIMEOUT, attempted: false };
         }
 
         let statusCode = 0;

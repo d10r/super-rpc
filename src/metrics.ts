@@ -71,6 +71,7 @@ export class Metrics {
     private readonly upstreamElements: Counter<string>;
     private readonly upstreamLatency: Histogram<string>;
     private readonly upstreamProbes: Counter<string>;
+    private readonly internalUpstreamElements: Counter<string>;
     private readonly coalesced: Counter<string>;
 
     private readonly retentionHeight: Gauge<string>;
@@ -176,6 +177,13 @@ export class Metrics {
             labelNames: ['network', 'capability', 'outcome'],
             registers: [this.registry],
         });
+        this.internalUpstreamElements = new Counter({
+            name: 'rpc_internal_upstream_elements_total',
+            help: 'Internal (non-client) upstream JSON-RPC element-attempts by role, purpose and outcome',
+            labelNames: ['network', 'role', 'purpose', 'method', 'outcome'],
+            registers: [this.registry],
+        });
+
         this.coalesced = new Counter({
             name: 'rpc_singleflight_coalesced_total',
             help: 'Requests coalesced onto an in-flight fill',
@@ -327,6 +335,15 @@ export class Metrics {
 
     probe(network: string, capability: string, outcome: string): void {
         this.upstreamProbes.inc({ network, capability, outcome });
+    }
+
+    // Dedicated internal-RPC accounting: one increment per element per
+    // upstream attempt actually put on the wire — a rejected batch envelope
+    // counts each element as an error and reissued singles count again, so
+    // totals reflect real forwarded traffic. `role` uses the v1 source
+    // vocabulary: 'archive' is reported as 'fallback', 'sole' as 'primary'.
+    internalUpstreamElement(network: string, role: string, purpose: string, method: string, outcome: string): void {
+        this.internalUpstreamElements.inc({ network, role, purpose, method, outcome });
     }
 
     incCoalesced(network: string): void {
