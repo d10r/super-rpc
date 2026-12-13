@@ -123,7 +123,13 @@ test_network() {
 
     # eth_getLogs Test
     echo -e "  ${BLUE}[GetLogs Test]${NC} eth_getLogs: "
-    make_rpc_call "$NETWORK" "eth_getLogs" '[{"fromBlock":"0x989680","toBlock":"0x989681", "address": "0x0000000000000000000000000000000000000000"}]' 6
+    # Base exercises archive logs. Sepolia may lack a route for block 10M.
+    local FROM=0x989680 TO=0x989681
+    if [[ "$NETWORK" == optimism-sepolia ]]; then
+        FROM=latest
+        TO=latest
+    fi
+    make_rpc_call "$NETWORK" "eth_getLogs" "$(printf '[{"fromBlock":"%s","toBlock":"%s","address":"0x0000000000000000000000000000000000000000"}]' "$FROM" "$TO")" 6
 
     # eth_call Test (Block 15M)
     echo -e "  ${BLUE}[eth_call Test]${NC} eth_call (Block 15M): "
@@ -224,7 +230,7 @@ METRICS_BODY=$(curl -s "$METRICS_URL/metrics")
 
 for METRIC in "rpc_requests_total" "rpc_cache_hits_total" "rpc_latency_seconds" "rpc_cache_misses_total"; do
     echo -n "  $METRIC present: "
-    if echo "$METRICS_BODY" | grep -q "$METRIC"; then
+    if grep -q "$METRIC" <<< "$METRICS_BODY"; then
         echo -e "${GREEN}OK${NC}"
         PASS=$((PASS+1))
     else
