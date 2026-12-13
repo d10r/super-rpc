@@ -24,3 +24,4 @@ docs/
 *.db-shm
 scripts/
 eslint.config.mjs
+config.yaml

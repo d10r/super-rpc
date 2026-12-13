@@ -78,8 +78,7 @@ jobs:
         docker compose up -d --build
         
         echo "Waiting for service to be healthy..."
-        sleep 10
-        curl --retry 5 --retry-connrefused http://localhost:4500/health
+        curl --fail --retry 6 --retry-delay 2 --retry-connrefused http://localhost:4500/health
         
         echo "Running Integration Tests..."
         chmod +x ./scripts/test_rpc.sh
