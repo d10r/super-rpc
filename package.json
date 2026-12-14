@@ -1,6 +1,6 @@
 {
   "name": "super-rpc",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "Middleware for EVM RPCs",
   "main": "dist/index.js",
   "engines": {
