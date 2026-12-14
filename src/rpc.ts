@@ -50,6 +50,7 @@ export interface LogsContext {
     ns(): string;
     // Finality snapshot sampled for this request.
     finality(): { F: number; generation: number };
+    noteArchiveHashes?(generation: number, hashes: ReadonlyMap<number, string>): void;
     // Locally cached canonical pointer at a height (durable header index /
     // observed canonical headers only; never an upstream resolve).
     // undefined = no cached opinion, not proof of non-canonicality.

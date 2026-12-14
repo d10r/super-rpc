@@ -173,6 +173,9 @@ interface NetState {
     cfg: Net;
     primary?: Upstream;
     archive?: Upstream;
+    stateFallback?: Upstream;
+    stateFallbackCheck?: Promise<boolean>;
+    logHeights: Map<string, number>;
     auth: Upstream;
     identity?: { chainId: number; genesisHash: string };
     generation: number;
@@ -333,6 +336,7 @@ export class ProxyService {
 
         const seen = new Set<string>();
         for (const cfg of networks as Net[]) {
+            if (cfg.stateFallback) logger.addSecretUrls?.([cfg.stateFallback]);
             const label = `${cfg.name}`;
             const mk = (url: string, role: 'primary' | 'archive' | 'sole') =>
                 new Upstream(url, role, `${label}:${role}`, logger, {
@@ -373,6 +377,8 @@ export class ProxyService {
                 () => this.bumpLogEpoch(cfg.name),
             );
             const net: NetState = {
+                stateFallback: cfg.stateFallback ? mk(cfg.stateFallback, 'archive') : undefined,
+                logHeights: new Map(),
                 cfg, primary, archive, auth, generation: 0, logEpoch: 0,
                 wms, ready: false, anchored: false, metaOk: true, metaF: 0, metaHash: '',
                 txLists: new Map(), memHeaders: new Map(), canonAt: new Map(), canonAtGen: -1,
@@ -504,6 +510,7 @@ export class ProxyService {
             maxSnapshotAgeMs: Math.max(60_000, 3 * (this.serverOpts.refreshIntervalMs ?? 30_000)),
             onConflict: reason => {
                 net.generation++;
+                net.logHeights.clear();
                 net.logEpoch++;
                 this.persistNet(net).catch(() => undefined);
                 this.logger.error(`[${net.cfg.name}] finality conflict: ${reason} (gen ${net.generation})`);
@@ -700,7 +707,7 @@ export class ProxyService {
     public async close(): Promise<void> {
         this.closed = true;
         for (const net of this.nets.values()) {
-            await Promise.all([net.primary, net.archive].map(u => u?.close()));
+            await Promise.all([net.primary, net.archive, net.stateFallback].map(u => u?.close()));
         }
     }
 
@@ -884,6 +891,18 @@ export class ProxyService {
             () => this.fetchDurable(net, gen, call, v, height, hash, key, batch, resolvedBlock));
     }
 
+    // Share the first probe across concurrent misses. Retry transient failures only.
+    private async verifyStateFallback(net: NetState, up: Upstream): Promise<boolean> {
+        const [r] = await up.sendRpc([{ method: 'eth_chainId' }], 'bootstrap').catch((): RpcReply[] => []);
+        const id = r && !isRpcError(r) ? parseQuantityToNumber(r.result) : undefined;
+        if (id === undefined) {
+            net.stateFallbackCheck = undefined;
+            return false;
+        }
+        up.quarantined = id !== net.identity?.chainId;
+        return !up.quarantined;
+    }
+
     private async fetchDurable(net: NetState, gen: number, call: RpcCall, v: NormalizedCall,
         height: number, hash: string, key: string, batch: Batch, resolvedBlock?: unknown): Promise<RpcReply> {
         const cap = CAP_FOR[call.method] ?? 'blocks';
@@ -907,22 +926,26 @@ export class ProxyService {
             candidates.push(net.primary!);
         }
         candidates.push(dual ? net.archive! : net.auth);
+        if (net.stateFallback && DURABLE_STATE.has(call.method)) candidates.push(net.stateFallback);
 
         let lastErr: RpcErrorShape | undefined;
         for (const up of candidates) {
+            if (up === net.stateFallback && !await (net.stateFallbackCheck ??= this.verifyStateFallback(net, up))) continue;
             // Selector spellings, preferred first. On a clearly unsupported
             // selector the SAME request retries the next spelling — a first
             // caller must not eat a provider's missing EIP-1898 support, and
             // only a working spelling is learned.
             const forms = this.selectorForms(up, call.method);
             let reply: RpcReply | undefined;
+            let historyRetry = false;
             for (const form of forms) {
-                // A bare-number spelling on the AUTHORITY needs no
-                // certification — its numeric view IS the canonical target;
-                // any other provider must re-verify the fresh mapping first.
-                if (form === 'number' && v.selector!.kind === 'hash' && up.role === 'primary' &&
-                    !(await this.certifiedNumberSelector(net, height, hash))) {
-                    continue; // hash->number needs a FRESH canonical mapping
+                if (historyRetry && form !== 'number') continue;
+                if (form === 'number') {
+                    if (v.selector!.kind === 'hash' && (historyRetry || up !== net.auth) &&
+                        !(await this.certifiedNumberSelector(net, height, hash))) continue;
+                    if (up === net.stateFallback && !(await this.certifiedNumberSelector(net, height, hash, up))) continue;
+                    if (DURABLE_STATE.has(call.method) &&
+                        (net.generation !== gen || height > (net.fin?.snapshot?.F ?? -1))) continue;
                 }
                 // exact requested selector spelling — a hash-addressed call
                 // forwards its hash verbatim; only non-hash selectors are
@@ -932,9 +955,14 @@ export class ProxyService {
                 reply = this.reuseResolvedBlock(net, up, call, params, resolvedBlock)
                     ?? await batch.enqueue(up, { method: call.method, params });
                 const c0 = isRpcError(reply) ? classifyReply(reply) : undefined;
+                if (c0?.kind === 'history_unavailable' && DURABLE_STATE.has(call.method)) {
+                    if (form === 'number') break;
+                    historyRetry = true; // per-call workaround, not a selector capability
+                    continue;
+                }
                 const unsupported = !!c0 && (c0.kind === 'unsupported_selector' || c0.kind === 'invalid_request');
                 if (!unsupported) {
-                    this.learnSelectorForm(up, call.method, form); // learn only what worked
+                    if (!historyRetry) this.learnSelectorForm(up, call.method, form); // learn only what worked
                     break;
                 }
                 reply = undefined;
@@ -944,7 +972,7 @@ export class ProxyService {
                 continue;
             }
             if (!isRpcError(reply)) {
-                const check = await this.validatePoint(net, call.method, reply.result, height, hash, v, gen, up.role !== 'primary');
+                const check = await this.validatePoint(net, call.method, reply.result, height, hash, v, gen, up === net.auth);
                 if (check === 'ok') {
                     if (net.generation !== gen) {
                         return rpcError(ERR.UNAVAILABLE, 'finality changed during fill, retry');
@@ -1051,11 +1079,13 @@ export class ProxyService {
         const durable = skipDb ? undefined
             : await this.db.headerGet(ns, { hash }).catch(() => undefined);
         const height = durable?.height ?? mem?.height;
-        // canonicality strong enough to satisfy requireCanonical and to carry
-        // durable decisions without an upstream call: the durable index or a
-        // memory entry observed canonical at/below F
-        let canonicalVerified = !!durable || mem?.finalized === true;
+        // Archive logs prove canonical height only, never header or tx contents.
         let resolvedHeight = durable?.height ?? (mem?.finalized ? mem.height : undefined);
+        if (resolvedHeight === undefined && net.generation === gen && F !== undefined) {
+            const hint = net.logHeights.get(hash);
+            if (hint !== undefined && hint <= F) resolvedHeight = hint;
+        }
+        let canonicalVerified = resolvedHeight !== undefined;
         if (sel.requireCanonical && !canonicalVerified) {
             // requireCanonical is never satisfied by an unverified primary:
             // resolve canonicality on the authority first. A proven orphan or
@@ -1098,13 +1128,17 @@ export class ProxyService {
             candidates.push(net.primary!);
         }
         candidates.push(dual ? net.archive! : net.auth);
+        if (net.stateFallback && DURABLE_STATE.has(call.method)) candidates.push(net.stateFallback);
 
         let lastErr: RpcErrorShape | undefined;
         let lazyDone = false;
         for (const up of candidates) {
+            if (up === net.stateFallback && !await (net.stateFallbackCheck ??= this.verifyStateFallback(net, up))) continue;
             const forms = this.hashSelectorForms(up, call.method);
             let reply: RpcReply | undefined;
+            let historyRetry = false;
             for (const form of forms) {
+                if (historyRetry && form !== 'number') continue;
                 // Downgrading {blockHash,requireCanonical} to a bare
                 // hash/number drops the flag the provider would enforce —
                 // only allowed once canonicality is verified.
@@ -1131,15 +1165,22 @@ export class ProxyService {
                     if (ctx.height === undefined || !ctx.canonical ||
                         F === undefined || ctx.height > F) continue;
                     if (!(await this.certifiedNumberSelector(net, ctx.height, sel.hash))) continue;
+                    if (up === net.stateFallback && !(await this.certifiedNumberSelector(net, ctx.height, sel.hash, up))) continue;
+                    if (net.generation !== gen || ctx.height > (net.fin?.snapshot?.F ?? -1)) continue;
                 }
                 const params = v.params.slice();
                 params[v.selectorIndex ?? 0] = this.hashWireSelector(sel, form, ctx.height);
                 reply = await batch.enqueue(up, { method: call.method, params });
                 const c0 = isRpcError(reply) ? classifyReply(reply) : undefined;
+                if (c0?.kind === 'history_unavailable' && DURABLE_STATE.has(call.method)) {
+                    if (form === 'number') break;
+                    historyRetry = true; // per-call workaround, not a selector capability
+                    continue;
+                }
                 const unsupported = !!c0 &&
                     (c0.kind === 'unsupported_selector' || c0.kind === 'invalid_request');
                 if (!unsupported) {
-                    this.learnSelectorForm(up, call.method, form);
+                    if (!historyRetry) this.learnSelectorForm(up, call.method, form);
                     break;
                 }
                 reply = undefined;
@@ -1150,9 +1191,8 @@ export class ProxyService {
             }
             if (isRpcError(reply)) {
                 const cls = classifyReply(reply)!;
-                // a terminal error on the AUTHORITY is authoritative — on
-                // the primary it still falls through to the archive
-                if (cls.terminal && up === net.auth) return reply;
+                // A state revert is definitive even on a non-authority provider.
+                if (cls.terminal && (up === net.auth || (cls.kind === 'revert' && DURABLE_STATE.has(call.method)))) return reply;
                 if (up.role === 'primary') net.wms?.noteError(cap, cls, ctx.height);
                 lastErr = reply.error;
                 continue; // immediate fallback
@@ -1426,12 +1466,13 @@ export class ProxyService {
     // A hash selector may only be sent as a bare number when the authority
     // FRESHLY confirms that height still maps to that hash — a cached pointer
     // could pin a pre-reorg mapping and silently serve a different block.
-    private async certifiedNumberSelector(net: NetState, height: number, hash: string): Promise<boolean> {
-        const [r] = await net.auth.sendRpc([
+    private async certifiedNumberSelector(net: NetState, height: number, hash: string, up = net.auth): Promise<boolean> {
+        const gen = net.generation;
+        const [r] = await up.sendRpc([
             { method: 'eth_getBlockByNumber', params: ['0x' + height.toString(16), false] },
         ], 'resolve').catch((): RpcReply[] => []);
         const ref = r && !isRpcError(r) ? parseBlockRef(r.result) : undefined;
-        if (r && !isRpcError(r)) this.noteHeader(net, r.result, { canonical: true, trusted: true, gen: net.generation });
+        if (up === net.auth && r && !isRpcError(r)) this.noteHeader(net, r.result, { canonical: true, trusted: true, gen });
         return !!ref && ref.height === height && ref.hash === hash;
     }
 
@@ -2034,6 +2075,13 @@ export class ProxyService {
             // untrusted: report no finality so the engine keeps every read on
             // volatile/archive routing and never stages durable coverage
             finality: () => ({ F: net.metaOk ? (net.fin?.snapshot?.F ?? -1) : -1, generation: net.generation }),
+            noteArchiveHashes: (gen, hashes) => {
+                if (net.generation !== gen) return;
+                for (const [height, hash] of hashes) {
+                    net.logHeights.set(hash, height);
+                    if (net.logHeights.size > MEM_HEADER_MAX) net.logHeights.delete(net.logHeights.keys().next().value!);
+                }
+            },
             // local-only canonical pointer (memory + durable index) for
             // archive-served rows; grouped authority resolution reserved for
             // finalized-primary strict checking (distinct uncached heights in

@@ -1283,3 +1283,25 @@ test('selector pins: enforced on volatile rows, never bless finalized data', asy
         assert.equal(db.logs.length, 1);
     }
 });
+
+test('only current finalized archive rows report distinct canonical log heights', async () => {
+    for (const source of ['archive', 'primary', 'volatile', 'stale']) {
+        const send = upstream(async () => ok([mkLog(10, 0), mkLog(10, 1)]));
+        const { ctx } = mkCtx({
+            F: source === 'volatile' ? 9 : 10, generation: 3,
+            primaryFloor: source === 'primary' ? 0 : Infinity,
+            primarySend: send, archiveSend: send,
+        });
+        if (source === 'stale') ctx.cachedCanonicalHashAt = async () => {
+            ctx.finality = () => ({ F: 10, generation: 4 });
+            return bhash(10);
+        };
+        const hints = [];
+        ctx.noteArchiveHashes = (gen, hashes) => hints.push([gen, ...hashes]);
+        const r = await new LogsService(new FakeDb()).execute(call({ fromBlock: q(10), toBlock: q(10) }), ctx);
+        if (source !== 'stale') assert.equal(r.result.length, 2);
+        // A stale request retries under generation 4. Only that retry may publish.
+        const gen = source === 'stale' ? 4 : 3;
+        assert.deepEqual(hints, source === 'primary' || source === 'volatile' ? [] : [[gen, [10, bhash(10)]]], source);
+    }
+});

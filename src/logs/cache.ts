@@ -1007,6 +1007,9 @@ export class LogsService implements LogsHandler {
                     throw new LogDataError('log blockHash conflicts with canonical pointer');
                 }
             }
+            if (task.hi <= state.F && task.hi <= state.ctx.finality().F && !this.stale(state)) {
+                state.ctx.noteArchiveHashes?.(state.generation, byHeight);
+            }
             return;
         }
         // Primary rows prove only against a canonical pointer: resolve every

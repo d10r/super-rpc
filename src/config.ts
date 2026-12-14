@@ -13,6 +13,7 @@ export interface NetworkConfig {
     name: string;
     primary?: string;
     fallback?: string;
+    stateFallback?: string;
     /** eth_getLogs coverage bucket width in blocks. Changing it rebuilds the log namespace. */
     bucketWidth: number;
     /** Confirmation-depth override when no usable `finalized` tag exists. */
@@ -185,6 +186,7 @@ function normalizeNetwork(raw: unknown, index: number, logger?: Logger): Network
         name: fields.name,
         primary,
         fallback,
+        stateFallback: optUrl(fields.stateFallback, `${where}.stateFallback`),
         bucketWidth: intField(fields.bucketWidth, NETWORK_DEFAULTS.bucketWidth, 1, `${where}.bucketWidth`),
         finalityBlocks: optIntField(fields.finalityBlocks, 1, `${where}.finalityBlocks`),
         primaryLogsMode: mode,

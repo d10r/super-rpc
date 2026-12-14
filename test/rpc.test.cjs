@@ -1568,3 +1568,109 @@ test('volatile numeric getLogs: zero canonical resolves', { timeout: 120000 }, a
     methodCalls(archive, 'eth_getBlockByNumber').length;
   assert.equal(byNum, 0, 'volatile fills verify against per-request expectations, never canonical resolves');
 });
+
+const missingHistory = { __error: true, code: -32001, message: 'block not found: hash 0xd955' };
+const historicalRevert = { code: -32000, message: 'historical backend error: execution reverted', data: '0x1234' };
+const stateArgs = block => [{ to: STATIC.resolver, data: '0x6f307dc3' }, { blockHash: block.hash }];
+
+test('historical revert retries hex once without teaching numeric selectors or contacting stateFallback', async t => {
+  const { chain } = buildChain(3, BLOCKS);
+  const extra = await new Upstream({ chain }).start();
+  t.after(() => extra.close());
+  const w = await mkWorld({ chain, prim: { none: true }, net: { stateFallback: extra.url } });
+  t.after(() => w.cleanup());
+  const { archive, rpc } = w;
+  const block = chain.block(31);
+  const dispatch = archive._dispatch.bind(archive);
+  archive._dispatch = (m, p) => {
+    if (m !== 'eth_call') return dispatch(m, p);
+    if (p[1] === block.number) throw historicalRevert;
+    return missingHistory;
+  };
+  // First request resolves the unknown hash, second uses the finalized header.
+  for (let i = 0; i < 2; i++) {
+    archive.reset();
+    const r = await rpc.call('eth_call', stateArgs(block));
+    assert.deepEqual(r.json.error, historicalRevert);
+    assert.deepEqual(methodCalls(archive, 'eth_call').map(e => e.params[1]), [{ blockHash: block.hash }, block.number]);
+  }
+  archive._dispatch = (m, p) => m === 'eth_call' ? '0xab' : dispatch(m, p);
+  assert.equal((await rpc.call('eth_call', stateArgs(block))).json.result, '0xab');
+  assert.equal(extra.calls, 0);
+});
+
+test('stateFallback checks chain and block, retries history misses and caches valid state', async t => {
+  const { chain } = buildChain(3, BLOCKS);
+  const extra = await new Upstream({ chain }).start();
+  t.after(() => extra.close());
+  const w = await mkWorld({ chain, prim: { none: true }, net: { stateFallback: extra.url } });
+  t.after(() => w.cleanup());
+  const { archive, rpc } = w;
+  const block = chain.block(31);
+  const orig = archive._dispatch.bind(archive);
+  archive._dispatch = (m, p) => m === 'eth_call' ? missingHistory : orig(m, p);
+  const dispatch = extra._dispatch.bind(extra);
+  extra._dispatch = (m, p) => {
+    if (m === 'eth_call') return p[1] === block.number ? '0xab' : missingHistory;
+    if (m === 'eth_getBlockByNumber' && p[0] !== block.number) return { ...block, number: p[0] };
+    return dispatch(m, p);
+  };
+  assert.equal((await rpc.call('eth_call', stateArgs(block))).json.result, '0xab');
+  assert.equal((await rpc.call('eth_call', stateArgs(block))).json.result, '0xab');
+  for (const up of [archive, extra]) {
+    assert.deepEqual(methodCalls(up, 'eth_call').map(e => e.params[1]), [{ blockHash: block.hash }, block.number]);
+  }
+  const other = chain.block(32);
+  await expect(t, w, 'eth_getBlockByHash', [other.hash, true]);
+  assert.ok((await rpc.call('eth_call', stateArgs(other))).json.error);
+  assert.deepEqual(methodCalls(extra, 'eth_call').at(-1).params[1], { blockHash: other.hash });
+  assert.equal(methodCalls(extra, 'eth_chainId').length, 1);
+});
+
+test('wrong-chain stateFallback is quarantined before any state request', async t => {
+  const { chain } = buildChain(3, BLOCKS);
+  const extra = await new Upstream({ chain, chainId: 99 }).start();
+  t.after(() => extra.close());
+  const w = await mkWorld({ chain, prim: { none: true }, net: { stateFallback: extra.url } });
+  t.after(() => w.cleanup());
+  const orig = w.archive._dispatch.bind(w.archive);
+  w.archive._dispatch = (m, p) => m === 'eth_call' ? missingHistory : orig(m, p);
+  for (const h of [31, 32]) assert.ok((await w.rpc.call('eth_call', stateArgs(chain.block(h)))).json.error);
+  assert.deepEqual(extra.log.map(e => e.method), ['eth_chainId']);
+});
+
+test('finalized archive log hints skip block resolution and preserve real durable headers until reorg', async t => {
+  const { ProxyService } = require('../dist/proxy.js');
+  const { Metrics } = require('../dist/metrics.js');
+  const { Logger } = require('../dist/logger.js');
+  const { CacheDb } = require('../dist/db/index.js');
+  const { chain } = buildChain(3, BLOCKS);
+  const archive = await new Upstream({ chain }).start();
+  const db = new CacheDb(':memory:', 16 << 20);
+  const p = new ProxyService([{ name: 't', fallback: archive.url, bucketWidth: W, genesisBlock: 0 }], db, new Metrics(), new Logger('none'));
+  t.after(async () => { await p.close(); await db.close(); archive.close(); });
+  await p.ready();
+  const request = (method, ...params) => p.handle('t', { jsonrpc: '2.0', id: 1, method, params });
+  const logs = await request('eth_getLogs', { fromBlock: qty(10), toBlock: qty(44) });
+  const [hash, next] = [...new Set(logs.result.map(l => l.blockHash))];
+  assert.ok(next);
+  const net = p.nets.get('t');
+  const ns = p.pointNs(net);
+  assert.equal(await db.headerGet(ns, { hash }), undefined);
+  assert.equal(net.memHeaders.has(hash), false);
+  archive.reset();
+  const block = await request('eth_getBlockByHash', hash, true);
+  assert.equal(block.result.hash, hash);
+  assert.equal((await db.headerGet(ns, { hash })).parentHash, block.result.parentHash);
+  assert.deepEqual(await request('eth_getBlockByHash', hash, true), block);
+  assert.deepEqual(archive.log.map(e => e.method), ['eth_getBlockByHash']);
+  const dispatch = archive._dispatch.bind(archive);
+  for (const bad of [{ number: '0x0' }, { hash }, { transactions: [hash] }]) {
+    archive._dispatch = (m, args) => m === 'eth_getBlockByHash' ? { ...dispatch(m, args), ...bad } : dispatch(m, args);
+    assert.ok((await request('eth_getBlockByHash', next, true)).error);
+  }
+  assert.equal(await db.headerGet(ns, { hash: next }), undefined);
+  assert.ok(net.logHeights.has(next));
+  net.fin.deps.onConflict('test reorg');
+  assert.equal(net.logHeights.has(next), false);
+});
